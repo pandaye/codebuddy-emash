@@ -1,0 +1,479 @@
+;;; codebuddy-emash-test.el --- Offline ERT unit tests for codebuddy-emash -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Tests CodeBuddy ACP protocol handling, vendor notification tolerance,
+;; localized error formatting, incremental tool merging, permission &
+;; elicitation queue integration, disk session scanning, JSONL fallback
+;; replay, replay trimming, config options, and session list views against
+;; `emash-core'.  All subprocesses and connections are mocked.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'codebuddy-emash)
+
+(defun codebuddy-emash-test--ht (&rest kvs)
+  "Build an `equal' hash-table from alternating KVS."
+  (apply #'emash-ht kvs))
+
+(ert-deftest codebuddy-emash-test-acp-handshake-framing-and-notifications ()
+  "Verify NDJSON framing, initialize (without agentInfo), and vendor notifications."
+  (let* ((sent nil)
+         (conn (codebuddy-emash-acp--make-conn
+                :session-handlers (make-hash-table :test 'equal)
+                :pending (make-hash-table :test 'equal)
+                :send-fn (lambda (line)
+                           (push (json-parse-string line :object-type 'alist)
+                                 sent))))
+         (init-ok nil)
+         (init-res nil))
+    (codebuddy-emash-acp-initialize
+     conn (lambda (ok res) (setq init-ok ok init-res res)))
+    (should (= (length sent) 1))
+    (let* ((req (car sent))
+           (id (alist-get 'id req))
+           (params (alist-get 'params req)))
+      (should (equal (alist-get 'method req) "initialize"))
+      (should (equal (alist-get 'protocolVersion params) 1))
+      ;; Vendor notification before response must be silently ignored
+      (codebuddy-emash-acp--handle-line
+       conn
+       "{\"jsonrpc\":\"2.0\",\"method\":\"_codebuddy.ai/command\",\"params\":{\"action\":\"workspace_info\"}}\n")
+      ;; Fragmented initialize response without agentInfo
+      (let ((resp (concat "{\"jsonrpc\":\"2.0\",\"id\":"
+                          (number-to-string id)
+                          ",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true},\"authMethods\":[{\"id\":\"iOA\",\"name\":\"Login with iOA\"}]}}\n")))
+        (codebuddy-emash-acp--process-filter conn nil (substring resp 0 22))
+        (should-not init-ok)
+        (codebuddy-emash-acp--process-filter conn nil (substring resp 22)))
+      (should init-ok)
+      (should (eq init-res conn))
+      (should (null (codebuddy-emash-acp-conn-agent-info conn)))
+      (should (equal (codebuddy-emash-acp-conn-protocol-version conn) 1))
+      (should (codebuddy-emash-acp-conn-initialized conn)))))
+
+(ert-deftest codebuddy-emash-test-error-display-msg-and-boolean-config ()
+  "Verify localized error formatting and boolean config option wire format."
+  (let ((codebuddy-emash-error-language 'zh))
+    (should (equal (codebuddy-emash-acp-error-message
+                    (codebuddy-emash-test--ht
+                     "code" -32603
+                     "message" "Internal error"
+                     "data" (codebuddy-emash-test--ht
+                             "displayMsg" (codebuddy-emash-test--ht
+                                           "zh" "模型不可用"
+                                           "en" "Model unavailable"))))
+                   "模型不可用"))
+    (let ((codebuddy-emash-error-language 'en))
+      (should (equal (codebuddy-emash-acp-error-message
+                      (codebuddy-emash-test--ht
+                       "code" -32603
+                       "message" "Internal error"
+                       "data" (codebuddy-emash-test--ht
+                               "displayMsg" (codebuddy-emash-test--ht
+                                             "zh" "模型不可用"
+                                             "en" "Model unavailable"))))
+                     "Model unavailable"))))
+  ;; Boolean config option sends `type: "boolean"' and true/false
+  (let* ((sent nil)
+         (conn (codebuddy-emash-acp--make-conn
+                :session-handlers (make-hash-table :test 'equal)
+                :pending (make-hash-table :test 'equal)
+                :initialized t
+                :send-fn (lambda (line)
+                           (push (json-parse-string line :object-type 'alist)
+                                 sent)))))
+    (codebuddy-emash-acp-set-config-option
+     conn "sid-1" "multitask" t #'ignore "boolean")
+    (let ((p (alist-get 'params (car sent))))
+      (should (equal (alist-get 'configId p) "multitask"))
+      (should (equal (alist-get 'type p) "boolean"))
+      (should (eq (alist-get 'value p) t)))))
+
+(ert-deftest codebuddy-emash-test-acp-permission-roundtrip-and-auto-approve ()
+  "Verify `session/request_permission' infers kind from _meta toolName and queues."
+  (let* ((sent nil)
+         (conn (codebuddy-emash-acp--make-conn
+                :session-handlers (make-hash-table :test 'equal)
+                :pending (make-hash-table :test 'equal)
+                :initialized t
+                :send-fn (lambda (line)
+                           (push (json-parse-string line :object-type 'alist)
+                                 sent))))
+         (emash-composer--pending-interactions nil)
+         (emash-permission-prompt-policy 'always-queue))
+    (with-temp-buffer
+      (codebuddy-emash-mode)
+      (puthash "s-perm" (current-buffer) codebuddy-emash--chat-buffers)
+      (setq-local emash-auto-approve-policy 'rules)
+      ;; 1) Read tool without `kind' field, only `_meta.codebuddy.ai/toolName: "Read"'
+      (codebuddy-emash-input-handle-permission
+       conn 10
+       (codebuddy-emash-test--ht
+        "sessionId" "s-perm"
+        "toolCall" (codebuddy-emash-test--ht
+                    "toolCallId" "tc-read"
+                    "rawInput" (codebuddy-emash-test--ht "file_path" "/tmp/a.el")
+                    "_meta" (codebuddy-emash-test--ht "codebuddy.ai/toolName" "Read"))
+        "options" (vector (codebuddy-emash-test--ht "optionId" "allow"
+                                                    "kind" "allow_once"
+                                                    "name" "Allow"))))
+      (should (= (length sent) 1))
+      (should (= (emash-composer-pending-count (current-buffer)) 0))
+      ;; 2) Bash tool with dangerous rm -rf -> queued under `rules' and `all-safe'
+      (setq-local emash-auto-approve-policy 'all-safe)
+      (codebuddy-emash-input-handle-permission
+       conn 11
+       (codebuddy-emash-test--ht
+        "sessionId" "s-perm"
+        "toolCall" (codebuddy-emash-test--ht
+                    "toolCallId" "tc-bash"
+                    "rawInput" (codebuddy-emash-test--ht "command" "rm -rf /tmp/x")
+                    "_meta" (codebuddy-emash-test--ht "codebuddy.ai/toolName" "Bash"))
+        "options" (vector (codebuddy-emash-test--ht "optionId" "allow"
+                                                    "kind" "allow_once"
+                                                    "name" "Allow")
+                          (codebuddy-emash-test--ht "optionId" "reject"
+                                                    "kind" "reject_once"
+                                                    "name" "Reject"))))
+      (should (= (length sent) 1))
+      (should (= (emash-composer-pending-count (current-buffer)) 1))
+      ;; 3) Manual answer via `codebuddy-emash-answer-permission'
+      (let ((emash-composer-permission-reader
+             (lambda (prompt choices)
+               (should (string-match-p "rm -rf /tmp/x" prompt))
+               (should (member "Allow" choices))
+               "Allow")))
+        (codebuddy-emash-answer-permission))
+      (should (= (length sent) 2))
+      (should (equal (alist-get 'optionId
+                                (alist-get 'outcome (alist-get 'result (car sent))))
+                     "allow"))
+      (should (= (emash-composer-pending-count (current-buffer)) 0))
+      ;; 4) Queue another and drain via `emash-composer-toggle-auto-approve' to `all'
+      (setq-local emash-auto-approve-policy nil)
+      (codebuddy-emash-input-handle-permission
+       conn 12
+       (codebuddy-emash-test--ht
+        "sessionId" "s-perm"
+        "toolCall" (codebuddy-emash-test--ht
+                    "toolCallId" "tc-bash-2"
+                    "rawInput" (codebuddy-emash-test--ht "command" "echo ok")
+                    "_meta" (codebuddy-emash-test--ht "codebuddy.ai/toolName" "Bash"))
+        "options" (vector (codebuddy-emash-test--ht "optionId" "allow"
+                                                    "kind" "allow_once"
+                                                    "name" "Allow"))))
+      (should (= (emash-composer-pending-count (current-buffer)) 1))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) "all (auto-approve everything, unsafe)")))
+        (emash-composer-toggle-auto-approve t))
+      (should (eq emash-auto-approve-policy 'all))
+      (should (= (length sent) 3))
+      (should (= (emash-composer-pending-count (current-buffer)) 0))
+      (remhash "s-perm" codebuddy-emash--chat-buffers))))
+
+(ert-deftest codebuddy-emash-test-live-turn-tool-merging-diff-plan-and-usage ()
+  "Verify CodeBuddy incremental tool merging, diff retention, plan, usage, and mode-line."
+  (with-temp-buffer
+    (codebuddy-emash-mode)
+    (should (derived-mode-p 'emash-mode))
+    (setq emash-transcript--busy t
+          emash-transcript--last-user-text "edit foo"
+          codebuddy-emash--turn-usage-by-msg (make-hash-table :test 'equal))
+    (emash-transcript-user-message "edit foo")
+    ;; User echo suppression
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "user_message_chunk"
+      "content" (codebuddy-emash-test--ht "text" "edit foo")))
+    (should-not emash-transcript--last-user-text)
+    ;; Thought chunk
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "agent_thought_chunk"
+      "content" (codebuddy-emash-test--ht "text" "Checking foo.el")))
+    ;; Bash tool: 1) initial tool_call (kind "other", no name field)
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "tool_call"
+      "toolCallId" "tc-bash"
+      "title" "Bash"
+      "kind" "other"
+      "status" "in_progress"
+      "_meta" (codebuddy-emash-test--ht "codebuddy.ai/toolName" "Bash")))
+    ;; 2) streaming JSON arg chunk in tool_call_update -> must NOT appear as output
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "tool_call_update"
+      "toolCallId" "tc-bash"
+      "rawInput" (codebuddy-emash-test--ht "command" "echo hi")
+      "content" (vector (codebuddy-emash-test--ht
+                         "type" "content"
+                         "content" (codebuddy-emash-test--ht
+                                    "type" "text"
+                                    "text" "{\"command\":\"echo hi\"}")))))
+    ;; 3) pending tool_call with full title/kind
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "tool_call"
+      "toolCallId" "tc-bash"
+      "title" "`echo hi`"
+      "kind" "execute"
+      "status" "pending"
+      "rawInput" (codebuddy-emash-test--ht "command" "echo hi")
+      "_meta" (codebuddy-emash-test--ht "codebuddy.ai/toolName" "Bash")))
+    ;; 4) completed tool_call_update WITHOUT title/kind/rawInput -> preserves them!
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "tool_call_update"
+      "toolCallId" "tc-bash"
+      "status" "completed"
+      "rawOutput" (codebuddy-emash-test--ht "type" "text" "text" "Stdout: hi")
+      "_meta" (codebuddy-emash-test--ht
+               "codebuddy.ai/rawResponse" (codebuddy-emash-test--ht "exitCode" 0))))
+    ;; Edit tool: pending has diff content, completed overwrites content with message -> diff preserved!
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "tool_call"
+      "toolCallId" "tc-edit"
+      "title" "Edit `/tmp/foo.el`"
+      "kind" "edit"
+      "status" "pending"
+      "locations" (vector (codebuddy-emash-test--ht "path" "/tmp/foo.el"))
+      "rawInput" (codebuddy-emash-test--ht "file_path" "/tmp/foo.el"
+                                           "old_string" "(defun old () nil)"
+                                           "new_string" "(defun new () t)")
+      "content" (vector (codebuddy-emash-test--ht "type" "diff"
+                                                  "path" "/tmp/foo.el"
+                                                  "oldText" "(defun old () nil)"
+                                                  "newText" "(defun new () t)"))
+      "_meta" (codebuddy-emash-test--ht "codebuddy.ai/toolName" "Edit")))
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "tool_call_update"
+      "toolCallId" "tc-edit"
+      "status" "completed"
+      "content" (vector (codebuddy-emash-test--ht
+                         "type" "content"
+                         "content" (codebuddy-emash-test--ht
+                                    "type" "text"
+                                    "text" "Successfully edited file: /tmp/foo.el")))
+      "rawOutput" (codebuddy-emash-test--ht
+                   "type" "text"
+                   "text" "Successfully edited file: /tmp/foo.el")))
+    ;; Plan update
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "plan"
+      "entries" (vector (codebuddy-emash-test--ht "content" "Step A" "status" "completed")
+                        (codebuddy-emash-test--ht "content" "Step B" "status" "in_progress"))))
+    ;; Assistant message + usage updates + config options
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "agent_message_chunk"
+      "content" (codebuddy-emash-test--ht "text" "Done editing **foo.el**.")))
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "usage_update"
+      "used" 50000 "size" 1000000
+      "_meta" (codebuddy-emash-test--ht
+               "codebuddy.ai/messageId" "m-1"
+               "usage" (codebuddy-emash-test--ht
+                        "total_tokens" 1200
+                        "completion_tokens" 45))))
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "config_option_update"
+      "configOptions"
+      (vector
+       (codebuddy-emash-test--ht
+        "id" "model" "type" "select" "currentValue" "hy4std"
+        "options" (vector (codebuddy-emash-test--ht "value" "hy4std" "name" "Hy4")))
+       (codebuddy-emash-test--ht "id" "thought_level" "type" "select" "currentValue" "high")
+       (codebuddy-emash-test--ht "id" "mode" "type" "select" "currentValue" "acceptEdits")
+       (codebuddy-emash-test--ht "id" "sandbox" "type" "select" "currentValue" "true")
+       (codebuddy-emash-test--ht "id" "multitask" "type" "boolean" "currentValue" t))))
+    (let ((turn-u (codebuddy-emash--sum-turn-usage)))
+      (emash-transcript-finish-turn (car turn-u) (cdr turn-u) "end_turn" '("end_turn")))
+    ;; Unfold Bash & Edit cards to verify preserved details
+    (save-excursion
+      (goto-char (point-min))
+      (search-forward "`echo hi`")
+      (beginning-of-line)
+      (emash-ui-toggle-fold-at-point)
+      (search-forward "Edit `/tmp/foo.el`")
+      (beginning-of-line)
+      (emash-ui-toggle-fold-at-point))
+    (let ((text (buffer-substring-no-properties (point-min) (point-max)))
+          (ml (emash-transcript-mode-line)))
+      (should (string-match-p "Think  Checking foo\\.el" text))
+      (should (string-match-p "\\$ echo hi" text))
+      (should (string-match-p "Stdout: hi" text))
+      (should-not (string-match-p "{\"command\":\"echo hi\"}" text))
+      (should (string-match-p "\\+ (defun new () t)" text))
+      (should (string-match-p "Plan (1/2)" text))
+      (should (string-match-p "Done editing foo\\.el\\." text))
+      (should (string-match-p "1200 tok (45 out)" text))
+      (should (string-match-p "Hy4" ml))
+      (should (string-match-p "high" ml))
+      (should (string-match-p "acceptEdits" ml))
+      (should (string-match-p "sandbox" ml))
+      (should (string-match-p "multitask" ml))
+      (should (string-match-p "5%" ml)))))
+
+(ert-deftest codebuddy-emash-test-slash-command-capf ()
+  "Verify `available_commands_update' feeds `emash-composer-capf' `/` completion."
+  (with-temp-buffer
+    (codebuddy-emash-mode)
+    (codebuddy-emash-render-handle-update
+     (codebuddy-emash-test--ht
+      "sessionUpdate" "available_commands_update"
+      "availableCommands"
+      (vector (codebuddy-emash-test--ht
+               "name" "compact"
+               "description" "Compact context"
+               "input" (codebuddy-emash-test--ht "hint" "[instructions]"))
+              (codebuddy-emash-test--ht
+               "name" "effort"
+               "description" "Set reasoning effort"))))
+    (goto-char (point-max))
+    (insert "/co")
+    (let* ((res (emash-composer-capf))
+           (cands (nth 2 res))
+           (ann (plist-get (nthcdr 3 res) :annotation-function)))
+      (should res)
+      (should (member "/compact" cands))
+      (should (equal (try-completion "/co" cands) "/compact"))
+      (should (string-match-p "Compact context" (funcall ann "/compact"))))))
+
+(ert-deftest codebuddy-emash-test-disk-session-scan-and-jsonl-replay ()
+  "Verify disk session scanner and JSONL fallback replay with turn trimming."
+  (let* ((root (make-temp-file "cb-sessions-" t))
+         (proj-dir (expand-file-name "tmp-proj" root))
+         (sub-dir (expand-file-name "sess-1/subagents" proj-dir))
+         (empty-file (expand-file-name "sess-empty.jsonl" proj-dir))
+         (sess-file (expand-file-name "sess-1.jsonl" proj-dir))
+         (sub-file (expand-file-name "agent-1.jsonl" sub-dir)))
+    (unwind-protect
+        (progn
+          (make-directory sub-dir t)
+          ;; Empty session (only session-meta) -> filtered when hide-empty=t
+          (with-temp-file empty-file
+            (insert "{\"type\":\"session-meta\",\"sessionId\":\"sess-empty\"}\n"))
+          ;; Subagent transcript -> ignored
+          (with-temp-file sub-file
+            (insert "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"sub\"}],\"cwd\":\"/tmp/proj\"}\n"))
+          ;; Real multi-turn session with reasoning + function_call + function_call_result
+          (with-temp-file sess-file
+            (insert "{\"type\":\"session-meta\",\"sessionId\":\"sess-1\",\"timestamp\":1700000000000}\n")
+            (insert "{\"type\":\"message\",\"role\":\"user\",\"cwd\":\"/tmp/proj\",\"content\":[{\"type\":\"input_text\",\"text\":\"turn one prompt\"}]}\n")
+            (insert "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn one reply\"}]}\n")
+            (insert "{\"type\":\"message\",\"role\":\"user\",\"cwd\":\"/tmp/proj\",\"content\":[{\"type\":\"input_text\",\"text\":\"turn two prompt\"}]}\n")
+            (insert "{\"type\":\"reasoning\",\"rawContent\":[{\"type\":\"reasoning_text\",\"text\":\"thinking two\"}]}\n")
+            (insert "{\"type\":\"function_call\",\"callId\":\"call-1\",\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}\n")
+            (insert "{\"type\":\"function_call_result\",\"callId\":\"call-1\",\"name\":\"Bash\",\"status\":\"completed\",\"output\":{\"type\":\"text\",\"text\":\"file.el\"}}\n")
+            (insert "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn two reply\"}]}\n")
+            (insert "{\"type\":\"ai-title\",\"aiTitle\":\"List Project Files\"}\n"))
+          (codebuddy-emash-session-clear-cache)
+          (let ((codebuddy-emash-sessions-root root)
+                (codebuddy-emash-session-hide-empty t))
+            (let ((items (codebuddy-emash-session-list)))
+              (should (= (length items) 1))
+              (should (equal (emash-hash-get (car items) "sessionId") "sess-1"))
+              (should (equal (emash-hash-get (car items) "cwd") "/tmp/proj"))
+              (should (equal (emash-hash-get (car items) "title") "List Project Files")))
+            ;; Test fallback replay via `codebuddy-emash--finish-session-load'
+            (let ((emash-max-replay-turns 1)
+                  (conn (codebuddy-emash-acp--make-conn
+                         :session-handlers (make-hash-table :test 'equal)
+                         :pending (make-hash-table :test 'equal)
+                         :initialized t
+                         :send-fn #'ignore)))
+              (with-temp-buffer
+                (codebuddy-emash-mode)
+                (setq codebuddy-emash--session-id "sess-1"
+                      codebuddy-emash--conn conn)
+                (codebuddy-emash-render-begin-replay nil)
+                (codebuddy-emash--finish-session-load
+                 (current-buffer) conn "sess-1" t (codebuddy-emash-test--ht))
+                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+                  (should (string-match-p "1 earlier turn hidden" txt))
+                  (should-not (string-match-p "turn one prompt" txt))
+                  (should (string-match-p "turn two prompt" txt))
+                  (should (string-match-p "Think  thinking two" txt))
+                  (should (string-match-p "`ls`" txt))
+                  (should (string-match-p "turn two reply" txt))
+                  (should (string-match-p "^codebuddy: List Project Files"
+                                          (buffer-name))))))))
+      (delete-directory root t))))
+
+(ert-deftest codebuddy-emash-test-default-config-and-title-rename ()
+  "Verify sequential default config application and `session_info_update' rename."
+  (let* ((sent nil)
+         (conn (codebuddy-emash-acp--make-conn
+                :session-handlers (make-hash-table :test 'equal)
+                :pending (make-hash-table :test 'equal)
+                :initialized t))
+         (codebuddy-emash-default-model "hy4std")
+         (codebuddy-emash-default-effort "high")
+         (codebuddy-emash-default-mode "acceptEdits"))
+    (cl-letf (((symbol-function 'codebuddy-emash-acp-live-p) (lambda (_) t))
+              ((symbol-function 'codebuddy-emash-acp-set-config-option)
+               (lambda (_c _sid cid val cb &optional _type)
+                 (push (cons cid val) sent)
+                 (funcall cb t
+                          (codebuddy-emash-test--ht
+                           "configOptions"
+                           (vector
+                            (codebuddy-emash-test--ht
+                             "id" "model" "currentValue" (if (equal cid "model") val "glm-5.0")
+                             "options" (vector (codebuddy-emash-test--ht "value" "hy4std")))
+                            (codebuddy-emash-test--ht
+                             "id" "thought_level" "currentValue" (if (equal cid "thought_level") val "enabled")
+                             "options" (vector (codebuddy-emash-test--ht "value" "high")))
+                            (codebuddy-emash-test--ht
+                             "id" "mode" "currentValue" (if (equal cid "mode") val "default")
+                             "options" (vector (codebuddy-emash-test--ht "value" "acceptEdits")))))))))
+      (with-temp-buffer
+        (codebuddy-emash-mode)
+        (setq codebuddy-emash--session-id "sid-abc123")
+        (setq codebuddy-emash--config-options
+              (vector
+               (codebuddy-emash-test--ht
+                "id" "model" "currentValue" "glm-5.0"
+                "options" (vector (codebuddy-emash-test--ht "value" "hy4std")))
+               (codebuddy-emash-test--ht
+                "id" "thought_level" "currentValue" "enabled"
+                "options" (vector (codebuddy-emash-test--ht "value" "high")))
+               (codebuddy-emash-test--ht
+                "id" "mode" "currentValue" "default"
+                "options" (vector (codebuddy-emash-test--ht "value" "acceptEdits")))))
+        (codebuddy-emash--apply-default-config (current-buffer) conn "sid-abc123")
+        (should (equal (nreverse sent)
+                       '(("model" . "hy4std")
+                         ("thought_level" . "high")
+                         ("mode" . "acceptEdits"))))
+        (codebuddy-emash-render-handle-update
+         (codebuddy-emash-test--ht "sessionUpdate" "session_info_update"
+                                   "title" "Refactor ACP layer"))
+        (should (string-match-p "^codebuddy: Refactor ACP layer" (buffer-name)))))))
+
+(ert-deftest codebuddy-emash-test-session-list-render ()
+  "Verify `codebuddy-emash-session-render' delegates cleanly to `emash-session-render'."
+  (with-temp-buffer
+    (emash-session-list-mode)
+    (setq-local emash-session--cwd "/tmp/proj-a")
+    (codebuddy-emash-session-render
+     (vector
+      (codebuddy-emash-test--ht "sessionId" "s1" "cwd" "/tmp/proj-a"
+                                "title" "Session One" "updatedAt" 1700000000000)
+      (codebuddy-emash-test--ht "sessionId" "s2" "cwd" "/tmp/proj-b"
+                                "title" "Session Two" "updatedAt" "2026-12-08T09:00:00Z")))
+    (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "codebuddy-emash Sessions" txt))
+      (should (string-match-p "Session One" txt))
+      (should (string-match-p "Session Two" txt)))))
+
+(provide 'codebuddy-emash-test)
+;;; codebuddy-emash-test.el ends here

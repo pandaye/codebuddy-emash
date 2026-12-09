@@ -53,6 +53,85 @@
       (should (equal (codebuddy-emash-acp-conn-protocol-version conn) 1))
       (should (codebuddy-emash-acp-conn-initialized conn)))))
 
+(ert-deftest codebuddy-emash-test-acp-connections-are-reused-per-cwd ()
+  "Verify equivalent directories share a connection and distinct directories do not."
+  (let ((codebuddy-emash-acp--connections (make-hash-table :test 'equal))
+        (starts nil)
+        (first nil)
+        (same nil)
+        (other nil))
+    (cl-letf (((symbol-function 'codebuddy-emash-acp-start)
+               (lambda (&rest kwargs)
+                 (let ((cwd (plist-get kwargs :cwd)))
+                   (push cwd starts)
+                   (codebuddy-emash-acp--make-conn
+                    :cwd cwd :initialized t :send-fn #'ignore)))))
+      (codebuddy-emash-acp-ensure
+       (lambda (ok conn) (setq first (and ok conn)))
+       :cwd "/tmp/project-a")
+      (codebuddy-emash-acp-ensure
+       (lambda (ok conn) (setq same (and ok conn)))
+       :cwd "/tmp/project-a/")
+      (codebuddy-emash-acp-ensure
+       (lambda (ok conn) (setq other (and ok conn)))
+       :cwd "/tmp/project-b")
+      (should (codebuddy-emash-acp-conn-p first))
+      (should (eq first same))
+      (should-not (eq first other))
+      (should (= (length starts) 2))
+      (should (= (hash-table-count codebuddy-emash-acp--connections) 2))
+      (should (eq first (gethash "/tmp/project-a/"
+                                codebuddy-emash-acp--connections)))
+      (should (eq other (gethash "/tmp/project-b/"
+                                codebuddy-emash-acp--connections))))))
+
+(ert-deftest codebuddy-emash-test-acp-process-starts-in-requested-cwd ()
+  "Verify the ACP subprocess inherits the connection's working directory."
+  (let (captured conn)
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (&rest _) "/tmp/codebuddy"))
+              ((symbol-function 'make-process)
+               (lambda (&rest _)
+                 (setq captured default-directory)
+                 'mock-process)))
+      (unwind-protect
+          (progn
+            (setq conn (codebuddy-emash-acp-start :cwd "/home/pandaye/aish"))
+            (should (equal captured "/home/pandaye/aish/"))
+            (should (equal (codebuddy-emash-acp-conn-cwd conn)
+                           "/home/pandaye/aish/")))
+        (when conn
+          (codebuddy-emash-acp-stop conn))))))
+
+(ert-deftest codebuddy-emash-test-disconnect-is-scoped-by-default ()
+  "Verify disconnect stops only the current directory unless prefix ALL is used."
+  (let ((codebuddy-emash-acp--connections (make-hash-table :test 'equal))
+        (default-directory "/tmp/project-a/")
+        (conn-a (codebuddy-emash-acp--make-conn
+                 :cwd "/tmp/project-a/" :send-fn #'ignore))
+        (conn-b (codebuddy-emash-acp--make-conn
+                 :cwd "/tmp/project-b/" :send-fn #'ignore)))
+    (puthash "/tmp/project-a/" conn-a codebuddy-emash-acp--connections)
+    (puthash "/tmp/project-b/" conn-b codebuddy-emash-acp--connections)
+    (codebuddy-emash-disconnect)
+    (should (codebuddy-emash-acp-conn-closed conn-a))
+    (should-not (codebuddy-emash-acp-conn-closed conn-b))
+    (should (= (hash-table-count codebuddy-emash-acp--connections) 1))
+    (codebuddy-emash-disconnect t)
+    (should (codebuddy-emash-acp-conn-closed conn-b))
+    (should (= (hash-table-count codebuddy-emash-acp--connections) 0))))
+
+(ert-deftest codebuddy-emash-test-new-session-uses-requested-connection ()
+  "Verify new sessions select the ACP connection for their target directory."
+  (let (seen)
+    (cl-letf (((symbol-function 'codebuddy-emash-acp-ensure)
+               (lambda (callback &rest args)
+                 (setq seen (plist-get args :cwd))
+                 (funcall callback nil
+                          (codebuddy-emash-test--ht "message" "stop")))))
+      (codebuddy-emash-new-session "/tmp/project-a")
+      (should (equal seen "/tmp/project-a")))))
+
 (ert-deftest codebuddy-emash-test-error-display-msg-and-boolean-config ()
   "Verify localized error formatting and boolean config option wire format."
   (let ((codebuddy-emash-error-language 'zh))

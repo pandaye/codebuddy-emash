@@ -1224,8 +1224,9 @@ on-disk `.jsonl' transcript."
                   (codebuddy-emash--apply-default-config buf conn-or-err sid)
                   (goto-char (point-max)))
                 (pop-to-buffer buf)))))))
-     #'codebuddy-emash-input-handle-permission
-     #'codebuddy-emash-input-handle-elicitation)))
+     :cwd dir
+     :permission-handler #'codebuddy-emash-input-handle-permission
+     :elicitation-handler #'codebuddy-emash-input-handle-elicitation)))
 
 ;;;###autoload
 (defun codebuddy-emash-open-session (session-id &optional cwd title)
@@ -1252,20 +1253,34 @@ on-disk `.jsonl' transcript."
              (codebuddy-emash-acp-session-load
               conn-or-err session-id dir
               (lambda (load-ok res)
-                (codebuddy-emash--finish-session-load
-                 buf conn-or-err session-id load-ok res)))))
-         #'codebuddy-emash-input-handle-permission
-         #'codebuddy-emash-input-handle-elicitation)))))
+                 (codebuddy-emash--finish-session-load
+                  buf conn-or-err session-id load-ok res)))))
+         :cwd dir
+         :permission-handler #'codebuddy-emash-input-handle-permission
+         :elicitation-handler #'codebuddy-emash-input-handle-elicitation)))))
 
 ;;;###autoload
-(defun codebuddy-emash-disconnect ()
-  "Stop the shared background `codebuddy --acp' process."
-  (interactive)
-  (if (codebuddy-emash-acp-live-p codebuddy-emash-acp--default-conn)
-      (progn
-        (codebuddy-emash-acp-stop codebuddy-emash-acp--default-conn)
-        (message "codebuddy-emash disconnected"))
-    (message "codebuddy-emash is not connected")))
+(defun codebuddy-emash-disconnect (&optional all)
+  "Stop the ACP connection for the current directory.
+With prefix argument ALL, stop every per-directory connection."
+  (interactive "P")
+  (if all
+      (let ((conns nil))
+        (maphash (lambda (_cwd conn) (push conn conns))
+                 codebuddy-emash-acp--connections)
+        (dolist (conn conns)
+          (codebuddy-emash-acp-stop conn))
+        (message "codebuddy-emash disconnected (%d connection%s)"
+                 (length conns) (if (= (length conns) 1) "" "s")))
+    (let* ((key (codebuddy-emash-acp--cwd-key default-directory))
+           (conn (gethash key codebuddy-emash-acp--connections)))
+      (if conn
+          (progn
+            (codebuddy-emash-acp-stop conn)
+            (message "codebuddy-emash disconnected from %s"
+                     (abbreviate-file-name key)))
+        (message "codebuddy-emash is not connected in %s"
+                 (abbreviate-file-name key))))))
 
 ;;;###autoload
 (defun codebuddy-emash-reload ()

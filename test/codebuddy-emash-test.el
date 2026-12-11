@@ -53,38 +53,6 @@
       (should (equal (codebuddy-emash-acp-conn-protocol-version conn) 1))
       (should (codebuddy-emash-acp-conn-initialized conn)))))
 
-(ert-deftest codebuddy-emash-test-acp-connections-are-reused-per-cwd ()
-  "Verify equivalent directories share a connection and distinct directories do not."
-  (let ((codebuddy-emash-acp--connections (make-hash-table :test 'equal))
-        (starts nil)
-        (first nil)
-        (same nil)
-        (other nil))
-    (cl-letf (((symbol-function 'codebuddy-emash-acp-start)
-               (lambda (&rest kwargs)
-                 (let ((cwd (plist-get kwargs :cwd)))
-                   (push cwd starts)
-                   (codebuddy-emash-acp--make-conn
-                    :cwd cwd :initialized t :send-fn #'ignore)))))
-      (codebuddy-emash-acp-ensure
-       (lambda (ok conn) (setq first (and ok conn)))
-       :cwd "/tmp/project-a")
-      (codebuddy-emash-acp-ensure
-       (lambda (ok conn) (setq same (and ok conn)))
-       :cwd "/tmp/project-a/")
-      (codebuddy-emash-acp-ensure
-       (lambda (ok conn) (setq other (and ok conn)))
-       :cwd "/tmp/project-b")
-      (should (codebuddy-emash-acp-conn-p first))
-      (should (eq first same))
-      (should-not (eq first other))
-      (should (= (length starts) 2))
-      (should (= (hash-table-count codebuddy-emash-acp--connections) 2))
-      (should (eq first (gethash "/tmp/project-a/"
-                                codebuddy-emash-acp--connections)))
-      (should (eq other (gethash "/tmp/project-b/"
-                                codebuddy-emash-acp--connections))))))
-
 (ert-deftest codebuddy-emash-test-acp-process-starts-in-requested-cwd ()
   "Verify the ACP subprocess inherits the connection's working directory."
   (let (captured conn)
@@ -103,34 +71,87 @@
         (when conn
           (codebuddy-emash-acp-stop conn))))))
 
+(ert-deftest codebuddy-emash-test-chats-isolate-acp-within-a-project ()
+  "Create A, open B, and return to A without switching ACP sessions."
+  (let ((codebuddy-emash-acp--connections (make-hash-table :test 'eq))
+        (codebuddy-emash--chat-buffers (make-hash-table :test 'equal))
+        (cwd temporary-file-directory)
+        buffers started created loaded)
+    (cl-letf (((symbol-function 'codebuddy-emash-acp-start)
+               (lambda (&rest args)
+                 (let ((conn (codebuddy-emash-acp--make-conn
+                              :cwd (plist-get args :cwd)
+                              :initialized t :send-fn #'ignore)))
+                   (push conn started)
+                   conn)))
+              ((symbol-function 'codebuddy-emash-acp-session-new)
+               (lambda (conn _cwd callback)
+                 (push conn created)
+                 (funcall callback t (emash-ht "sessionId" "session-a"))))
+              ((symbol-function 'codebuddy-emash-acp-session-load)
+               (lambda (conn sid _cwd callback)
+                 (push (cons sid conn) loaded)
+                 (funcall callback t (emash-ht))))
+              ((symbol-function 'codebuddy-emash-session-read-replay-events)
+               #'ignore)
+              ((symbol-function 'pop-to-buffer)
+               (lambda (buf &rest _) (push buf buffers) buf)))
+      (unwind-protect
+          (progn
+            (codebuddy-emash-new-session cwd)
+            (codebuddy-emash-open-session "session-b" cwd)
+            (let ((a (gethash "session-a" codebuddy-emash--chat-buffers))
+                  (b (gethash "session-b" codebuddy-emash--chat-buffers)))
+              (codebuddy-emash-open-session "session-a" cwd)
+              (should (eq a (car buffers)))
+              (should-not (eq (car created) (cdar loaded)))
+              (should (= (length started) 2))
+              (kill-buffer b)
+              (should (codebuddy-emash-acp-conn-closed (cdar loaded)))
+              (should (codebuddy-emash-acp-live-p (car created)))))
+        (mapc #'kill-buffer (delete-dups buffers))))))
+
 (ert-deftest codebuddy-emash-test-disconnect-is-scoped-by-default ()
-  "Verify disconnect stops only the current directory unless prefix ALL is used."
-  (let ((codebuddy-emash-acp--connections (make-hash-table :test 'equal))
-        (default-directory "/tmp/project-a/")
-        (conn-a (codebuddy-emash-acp--make-conn
-                 :cwd "/tmp/project-a/" :send-fn #'ignore))
-        (conn-b (codebuddy-emash-acp--make-conn
-                 :cwd "/tmp/project-b/" :send-fn #'ignore)))
-    (puthash "/tmp/project-a/" conn-a codebuddy-emash-acp--connections)
-    (puthash "/tmp/project-b/" conn-b codebuddy-emash-acp--connections)
-    (codebuddy-emash-disconnect)
-    (should (codebuddy-emash-acp-conn-closed conn-a))
-    (should-not (codebuddy-emash-acp-conn-closed conn-b))
-    (should (= (hash-table-count codebuddy-emash-acp--connections) 1))
-    (codebuddy-emash-disconnect t)
+  "Verify that disconnect is scoped to a chat, a directory, or all chats."
+  (let* ((codebuddy-emash-acp--connections (make-hash-table :test 'eq))
+         (codebuddy-emash--chat-buffers (make-hash-table :test 'equal))
+         (cwd "/tmp/project-a/")
+         (conn-a (codebuddy-emash-acp--make-conn :cwd cwd :send-fn #'ignore))
+         (conn-b (codebuddy-emash-acp--make-conn :cwd cwd :send-fn #'ignore))
+         (conn-c (codebuddy-emash-acp--make-conn
+                  :cwd "/tmp/project-b/" :send-fn #'ignore)))
+    (dolist (conn (list conn-a conn-b conn-c))
+      (puthash conn t codebuddy-emash-acp--connections))
+    (with-temp-buffer
+      (codebuddy-emash-mode)
+      (setq codebuddy-emash--conn conn-a)
+      (codebuddy-emash-disconnect)
+      (should (codebuddy-emash-acp-conn-closed conn-a))
+      (should (codebuddy-emash-acp-live-p conn-b))
+      (should (codebuddy-emash-acp-live-p conn-c)))
+    (let ((default-directory cwd))
+      (codebuddy-emash-disconnect))
     (should (codebuddy-emash-acp-conn-closed conn-b))
+    (should (codebuddy-emash-acp-live-p conn-c))
+    (codebuddy-emash-disconnect t)
+    (should (codebuddy-emash-acp-conn-closed conn-c))
     (should (= (hash-table-count codebuddy-emash-acp--connections) 0))))
 
 (ert-deftest codebuddy-emash-test-new-session-uses-requested-connection ()
-  "Verify new sessions select the ACP connection for their target directory."
-  (let (seen)
-    (cl-letf (((symbol-function 'codebuddy-emash-acp-ensure)
-               (lambda (callback &rest args)
-                 (setq seen (plist-get args :cwd))
-                 (funcall callback nil
-                          (codebuddy-emash-test--ht "message" "stop")))))
+  "Verify a failed creation closes the connection for the requested directory."
+  (let ((codebuddy-emash-acp--connections (make-hash-table :test 'eq))
+        conn)
+    (cl-letf (((symbol-function 'codebuddy-emash-acp-start)
+               (lambda (&rest args)
+                 (setq conn (codebuddy-emash-acp--make-conn
+                             :cwd (plist-get args :cwd)
+                             :initialized t :send-fn #'ignore))))
+              ((symbol-function 'codebuddy-emash-acp-session-new)
+               (lambda (_conn _cwd callback)
+                 (funcall callback nil (emash-ht "message" "stop")))))
       (codebuddy-emash-new-session "/tmp/project-a")
-      (should (equal seen "/tmp/project-a")))))
+      (should (equal (codebuddy-emash-acp-conn-cwd conn) "/tmp/project-a"))
+      (should (codebuddy-emash-acp-conn-closed conn)))))
 
 (ert-deftest codebuddy-emash-test-error-display-msg-and-boolean-config ()
   "Verify localized error formatting and boolean config option wire format."

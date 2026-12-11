@@ -80,20 +80,12 @@ Falls back through `en' and `zh-hant' when the preferred key is absent."
   (closed nil)
   send-fn)
 
-(defvar codebuddy-emash-acp--connections (make-hash-table :test 'equal)
-  "ACP connections keyed by normalized working directory.")
+(defvar codebuddy-emash-acp--connections (make-hash-table :test 'eq)
+  "Set of ACP connections owned by CodeBuddy chats.")
 
 (defun codebuddy-emash-acp--cwd-key (cwd)
   "Return the canonical connection key for CWD."
   (file-name-as-directory (expand-file-name (or cwd default-directory))))
-
-(defun codebuddy-emash-acp--forget-connection (conn)
-  "Remove CONN from the per-directory connection registry."
-  (when (codebuddy-emash-acp-conn-p conn)
-    (let ((cwd (codebuddy-emash-acp-conn-cwd conn)))
-      (when (and cwd
-                 (eq conn (gethash cwd codebuddy-emash-acp--connections)))
-        (remhash cwd codebuddy-emash-acp--connections)))))
 
 (defun codebuddy-emash-acp-live-p (conn)
   "Return non-nil when CONN is open and able to accept requests."
@@ -290,7 +282,7 @@ installed this is a silent no-op."
           (codebuddy-emash-acp-conn-initialized conn) nil)
     (codebuddy-emash-acp--fail-pending
      conn (format "ACP process exited: %s" (string-trim event)))
-    (codebuddy-emash-acp--forget-connection conn)))
+    (remhash conn codebuddy-emash-acp--connections)))
 
 (cl-defun codebuddy-emash-acp-start (&key cwd permission-handler elicitation-handler)
   "Start a new `codebuddy --acp' process in CWD and return its connection."
@@ -324,6 +316,7 @@ installed this is a silent no-op."
                   :sentinel (lambda (p ev)
                               (codebuddy-emash-acp--process-sentinel conn p ev))))))
     (setf (codebuddy-emash-acp-conn-process conn) proc)
+    (puthash conn t codebuddy-emash-acp--connections)
     conn))
 
 (defun codebuddy-emash-acp-stop (conn)
@@ -338,7 +331,7 @@ installed this is a silent no-op."
     (let ((sbuf (codebuddy-emash-acp-conn-stderr-buffer conn)))
       (when (buffer-live-p sbuf)
         (kill-buffer sbuf)))
-    (codebuddy-emash-acp--forget-connection conn)))
+    (remhash conn codebuddy-emash-acp--connections)))
 
 (defun codebuddy-emash-acp-initialize (conn callback)
   "Perform ACP `initialize' handshake on CONN and invoke CALLBACK."
@@ -379,30 +372,6 @@ installed this is a silent no-op."
                  (funcall cb t conn)))
            (dolist (cb waiters)
              (funcall cb nil res)))))))))
-
-(cl-defun codebuddy-emash-acp-ensure (callback &key cwd permission-handler elicitation-handler)
-  "Ensure the ACP connection for CWD is started and initialized.
-Connections are reused per normalized working directory.  CALLBACK receives
-`(OK CONN-OR-ERROR)' as with other ACP requests."
-  (let* ((dir (codebuddy-emash-acp--cwd-key cwd))
-         (conn (gethash dir codebuddy-emash-acp--connections)))
-    (unless (codebuddy-emash-acp-live-p conn)
-      (when conn
-        (codebuddy-emash-acp--forget-connection conn))
-      (setq conn (codebuddy-emash-acp-start
-                  :cwd dir
-                  :permission-handler permission-handler
-                  :elicitation-handler elicitation-handler))
-      (puthash dir conn codebuddy-emash-acp--connections))
-    (when (and permission-handler
-               (null (codebuddy-emash-acp-conn-permission-handler conn)))
-      (setf (codebuddy-emash-acp-conn-permission-handler conn)
-            permission-handler))
-    (when (and elicitation-handler
-               (null (codebuddy-emash-acp-conn-elicitation-handler conn)))
-      (setf (codebuddy-emash-acp-conn-elicitation-handler conn)
-            elicitation-handler))
-    (codebuddy-emash-acp-initialize conn callback)))
 
 ;;; Error formatting
 

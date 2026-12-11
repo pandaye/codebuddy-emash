@@ -93,12 +93,12 @@ When nil, keeps the server default."
         codebuddy-emash--turn-usage-by-msg (make-hash-table :test 'equal)))
 
 (defun codebuddy-emash--on-kill-buffer ()
-  "Unregister ACP routing when chat buffer is killed."
-  (when (and codebuddy-emash--conn codebuddy-emash--session-id)
-    (codebuddy-emash-acp-register-session
-     codebuddy-emash--conn codebuddy-emash--session-id nil))
-  (when codebuddy-emash--session-id
-    (remhash codebuddy-emash--session-id codebuddy-emash--chat-buffers)))
+  "Stop the ACP connection owned by the killed chat buffer."
+  (when (eq (gethash codebuddy-emash--session-id codebuddy-emash--chat-buffers)
+            (current-buffer))
+    (remhash codebuddy-emash--session-id codebuddy-emash--chat-buffers))
+  (when codebuddy-emash--conn
+    (codebuddy-emash-acp-stop codebuddy-emash--conn)))
 
 (defun codebuddy-emash--buffer-name (session-id &optional title)
   "Compute a readable buffer name for SESSION-ID and optional TITLE."
@@ -1197,36 +1197,46 @@ on-disk `.jsonl' transcript."
       (setq-local emash-session--cwd cwd))
     (codebuddy-emash-session-refresh)))
 
+(defun codebuddy-emash--start-connection (cwd)
+  "Start an ACP connection in CWD for one chat."
+  ;; CodeBuddy 2.190.0 closes a session's event streams when switching away.
+  (codebuddy-emash-acp-start
+   :cwd cwd
+   :permission-handler #'codebuddy-emash-input-handle-permission
+   :elicitation-handler #'codebuddy-emash-input-handle-elicitation))
+
 ;;;###autoload
 (defun codebuddy-emash-new-session (&optional cwd)
   "Start a new CodeBuddy ACP session in CWD (defaults to project root)."
   (interactive)
-  (let ((dir (expand-file-name (or cwd (emash-chat-default-cwd)))))
+  (let* ((dir (expand-file-name (or cwd (emash-chat-default-cwd))))
+         (conn (codebuddy-emash--start-connection dir)))
     (message "Starting new codebuddy session in %s…" (abbreviate-file-name dir))
-    (codebuddy-emash-acp-ensure
-     (lambda (ok conn-or-err)
+    (codebuddy-emash-acp-initialize
+     conn
+     (lambda (ok result)
        (if (not ok)
-           (message "codebuddy-emash connect failed: %s"
-                    (codebuddy-emash-acp-error-message conn-or-err))
+           (progn
+             (codebuddy-emash-acp-stop conn)
+             (message "codebuddy-emash connect failed: %s"
+                      (codebuddy-emash-acp-error-message result)))
          (codebuddy-emash-acp-session-new
-          conn-or-err dir
+          conn dir
           (lambda (new-ok res)
             (if (not new-ok)
-                (message "session/new failed: %s"
-                         (codebuddy-emash-acp-error-message res))
+                (progn
+                  (codebuddy-emash-acp-stop conn)
+                  (message "session/new failed: %s"
+                           (codebuddy-emash-acp-error-message res)))
               (let* ((sid (emash-hash-get res "sessionId"))
                      (buf (codebuddy-emash--prepare-chat-buffer
                            sid dir "New Session")))
-                (codebuddy-emash--bind-session
-                 buf conn-or-err sid dir "New Session")
+                (codebuddy-emash--bind-session buf conn sid dir "New Session")
                 (with-current-buffer buf
                   (codebuddy-emash--apply-session-meta res)
-                  (codebuddy-emash--apply-default-config buf conn-or-err sid)
+                  (codebuddy-emash--apply-default-config buf conn sid)
                   (goto-char (point-max)))
-                (pop-to-buffer buf)))))))
-     :cwd dir
-     :permission-handler #'codebuddy-emash-input-handle-permission
-     :elicitation-handler #'codebuddy-emash-input-handle-elicitation)))
+                (pop-to-buffer buf))))))))))
 
 ;;;###autoload
 (defun codebuddy-emash-open-session (session-id &optional cwd title)
@@ -1238,67 +1248,56 @@ on-disk `.jsonl' transcript."
                (codebuddy-emash-acp-live-p codebuddy-emash--conn)))
         (pop-to-buffer existing)
       (let* ((dir (expand-file-name (or cwd (emash-chat-default-cwd))))
+             (conn (codebuddy-emash--start-connection dir))
              (buf (codebuddy-emash--prepare-chat-buffer session-id dir title)))
+        (with-current-buffer buf
+          (setq codebuddy-emash--conn conn))
+        (puthash session-id buf codebuddy-emash--chat-buffers)
         (pop-to-buffer buf)
-        (codebuddy-emash-acp-ensure
-         (lambda (ok conn-or-err)
+        (codebuddy-emash-acp-initialize
+         conn
+         (lambda (ok result)
            (if (not ok)
-               (when (buffer-live-p buf)
-                 (with-current-buffer buf
-                   (emash-transcript-error
-                    (codebuddy-emash-acp-error-message conn-or-err))))
-             (codebuddy-emash--bind-session buf conn-or-err session-id dir title)
+               (progn
+                 (when (eq (gethash session-id codebuddy-emash--chat-buffers) buf)
+                   (remhash session-id codebuddy-emash--chat-buffers))
+                 (codebuddy-emash-acp-stop conn)
+                 (when (buffer-live-p buf)
+                   (with-current-buffer buf
+                     (emash-transcript-error
+                      (codebuddy-emash-acp-error-message result)))))
+             (codebuddy-emash--bind-session buf conn session-id dir title)
              (with-current-buffer buf
                (codebuddy-emash-render-begin-replay))
              (codebuddy-emash-acp-session-load
-              conn-or-err session-id dir
+              conn session-id dir
               (lambda (load-ok res)
-                 (codebuddy-emash--finish-session-load
-                  buf conn-or-err session-id load-ok res)))))
-         :cwd dir
-         :permission-handler #'codebuddy-emash-input-handle-permission
-         :elicitation-handler #'codebuddy-emash-input-handle-elicitation)))))
+                (codebuddy-emash--finish-session-load buf conn session-id load-ok res)
+                (unless load-ok
+                  (codebuddy-emash-acp-stop conn)))))))))))
 
 ;;;###autoload
 (defun codebuddy-emash-disconnect (&optional all)
-  "Stop the ACP connection for the current directory.
-With prefix argument ALL, stop every per-directory connection."
+  "Stop this chat's ACP connection, or the current directory's connections.
+With prefix argument ALL, stop all CodeBuddy ACP connections."
   (interactive "P")
-  (if all
-      (let ((conns nil))
-        (maphash (lambda (_cwd conn) (push conn conns))
-                 codebuddy-emash-acp--connections)
-        (dolist (conn conns)
-          (codebuddy-emash-acp-stop conn))
-        (message "codebuddy-emash disconnected (%d connection%s)"
-                 (length conns) (if (= (length conns) 1) "" "s")))
-    (let* ((key (codebuddy-emash-acp--cwd-key default-directory))
-           (conn (gethash key codebuddy-emash-acp--connections)))
-      (if conn
-          (progn
-            (codebuddy-emash-acp-stop conn)
-            (message "codebuddy-emash disconnected from %s"
-                     (abbreviate-file-name key)))
-        (message "codebuddy-emash is not connected in %s"
-                 (abbreviate-file-name key))))))
-
-;;;###autoload
-(defun codebuddy-emash-reload ()
-  "Reload `emash-core' and `codebuddy-emash' modules."
-  (interactive)
-  (emash-core-reload)
-  (let* ((dir (file-name-directory (or (locate-library "codebuddy-emash.el")
-                                       (locate-library "codebuddy-emash")
-                                       (user-error "Cannot locate codebuddy-emash source")))))
-    (dolist (f '("codebuddy-emash-acp.el"
-                 "codebuddy-emash-session.el"
-                 "codebuddy-emash.el"))
-      (load (expand-file-name f dir) nil t))
-    (when (and (derived-mode-p 'codebuddy-emash-mode)
-               codebuddy-emash--session-id
-               (codebuddy-emash-acp-live-p codebuddy-emash--conn))
-      (codebuddy-emash-reload-session))
-    (message "Reloaded codebuddy-emash from %s" dir)))
+  (let ((cwd (codebuddy-emash-acp--cwd-key default-directory))
+        conns)
+    (if (and (not all) (derived-mode-p 'codebuddy-emash-mode))
+        (when (codebuddy-emash-acp-live-p codebuddy-emash--conn)
+          (push codebuddy-emash--conn conns))
+      (maphash (lambda (conn _)
+                 (when (or all (equal cwd (codebuddy-emash-acp-conn-cwd conn)))
+                   (push conn conns)))
+               codebuddy-emash-acp--connections))
+    (maphash (lambda (_sid buf)
+               (when (and (buffer-live-p buf)
+                          (memq (buffer-local-value 'codebuddy-emash--conn buf) conns))
+                 (emash-composer-cancel-pending-for-buffer buf)))
+             codebuddy-emash--chat-buffers)
+    (mapc #'codebuddy-emash-acp-stop conns)
+    (message "codebuddy-emash disconnected (%d connection%s)"
+             (length conns) (if (= (length conns) 1) "" "s"))))
 
 (provide 'codebuddy-emash)
 ;;; codebuddy-emash.el ends here

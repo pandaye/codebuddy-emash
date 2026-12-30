@@ -585,7 +585,9 @@ STATUS restricts `content' fallback to finished states."
         ("session_info_update"
          (when-let* ((title (codebuddy-emash--non-null
                              (emash-hash-get upd "title"))))
-           (emash-transcript-set-title title)))))))
+           (emash-transcript-set-title title)
+           (when codebuddy-emash--session-id
+             (emash-topics-update-session-title 'codebuddy codebuddy-emash--session-id title))))))))
 
 (defun codebuddy-emash-render-handle-update (upd)
   "Handle one ACP `session/update' hash-table UPD in current chat buffer."
@@ -893,6 +895,7 @@ STATUS restricts `content' fallback to finished states."
           codebuddy-emash--session-id session-id
           emash-transcript--title title)
     (puthash session-id buf codebuddy-emash--chat-buffers)
+    (emash-topics-attach-buffer 'codebuddy session-id default-directory title)
     (codebuddy-emash-acp-register-session
      conn session-id
      (lambda (upd _params)
@@ -965,7 +968,8 @@ on-disk `.jsonl' transcript."
      (emash-transcript--busy
       (user-error "A turn is currently running; press C-c C-b to cancel"))
      (t
-      (let ((buf (current-buffer)))
+      (let ((buf (current-buffer))
+            (payload-text (emash-topics-prepare-prompt text)))
         (emash-composer-record-history text)
         (emash-composer-clear)
         (setq emash-transcript--busy t
@@ -974,7 +978,7 @@ on-disk `.jsonl' transcript."
         (emash-transcript-user-message text)
         (force-mode-line-update)
         (codebuddy-emash-acp-session-prompt
-         codebuddy-emash--conn codebuddy-emash--session-id text
+         codebuddy-emash--conn codebuddy-emash--session-id payload-text
          (lambda (ok res)
            (when (buffer-live-p buf)
              (with-current-buffer buf
@@ -1167,8 +1171,9 @@ on-disk `.jsonl' transcript."
               items)))
     (emash-session-render
      (nreverse items)
+     :backend 'codebuddy
      :heading "codebuddy-emash Sessions"
-     :help "   [RET: open  c: new  g: refresh  q: quit]\n")))
+     :help "   [RET: open  c: new  t: topic  g: refresh  q: quit]\n")))
 
 (defun codebuddy-emash-session-refresh ()
   "Scan on-disk CodeBuddy transcripts and repaint `*codebuddy-emash-sessions*'."
@@ -1182,6 +1187,7 @@ on-disk `.jsonl' transcript."
       (unless (derived-mode-p 'emash-session-list-mode)
         (emash-session-list-mode))
       (setq-local emash-session--cwd cwd
+                  emash-session--backend 'codebuddy
                   emash-session--open-fn #'codebuddy-emash-open-session
                   emash-session--new-fn #'codebuddy-emash-new-session
                   emash-session--refresh-fn #'codebuddy-emash-session-refresh)
@@ -1206,8 +1212,9 @@ on-disk `.jsonl' transcript."
    :elicitation-handler #'codebuddy-emash-input-handle-elicitation))
 
 ;;;###autoload
-(defun codebuddy-emash-new-session (&optional cwd)
-  "Start a new CodeBuddy ACP session in CWD (defaults to project root)."
+(defun codebuddy-emash-new-session (&optional cwd on-created)
+  "Start a new CodeBuddy ACP session in CWD (defaults to project root).
+When ON-CREATED is non-nil, calls (ON-CREATED SESSION-ID CWD TITLE)."
   (interactive)
   (let* ((dir (expand-file-name (or cwd (emash-chat-default-cwd))))
          (conn (codebuddy-emash--start-connection dir)))
@@ -1231,6 +1238,8 @@ on-disk `.jsonl' transcript."
               (let* ((sid (emash-hash-get res "sessionId"))
                      (buf (codebuddy-emash--prepare-chat-buffer
                            sid dir "New Session")))
+                (when (functionp on-created)
+                  (funcall on-created sid dir "New Session"))
                 (codebuddy-emash--bind-session buf conn sid dir "New Session")
                 (with-current-buffer buf
                   (codebuddy-emash--apply-session-meta res)
@@ -1298,6 +1307,12 @@ With prefix argument ALL, stop all CodeBuddy ACP connections."
     (mapc #'codebuddy-emash-acp-stop conns)
     (message "codebuddy-emash disconnected (%d connection%s)"
              (length conns) (if (= (length conns) 1) "" "s"))))
+
+(emash-topics-register-backend 'codebuddy
+                               :label "CodeBuddy"
+                               :open #'codebuddy-emash-open-session
+                               :new #'codebuddy-emash-new-session
+                               :list-sessions-fn #'codebuddy-emash)
 
 (provide 'codebuddy-emash)
 ;;; codebuddy-emash.el ends here

@@ -88,6 +88,10 @@ When nil, keeps the server default."
   '("auto" "acceptEdits" "accept-edits" "bypassPermissions" "dontAsk")
   "ACP permission mode values that silently approve edits or commands.")
 
+(defconst codebuddy-emash--readonly-safe-tools
+  '("read" "grep" "glob" "search")
+  "Built-in read-only tool names/kinds allowed in `read-only' delegation.")
+
 ;;; Major mode
 
 (defvar codebuddy-emash-mode-map
@@ -648,7 +652,7 @@ STATUS restricts `content' fallback to finished states."
                     (and cached (emash-hash-get cached "title"))
                     tool-name
                     "tool call")))
-    (list :buffer chat-buf :kind kind :title title :cmd cmd)))
+    (list :buffer chat-buf :kind kind :tool-name tool-name :title title :cmd cmd)))
 
 (defun codebuddy-emash--pick-allow-option (params)
   "Return the best allow `optionId' from permission PARAMS, or nil."
@@ -692,6 +696,24 @@ STATUS restricts `content' fallback to finished states."
                    (zerop (emash-composer-pending-count chat-buf)))
           (emash-agent-update job round 'progress))))))
 
+(defun codebuddy-emash--readonly-safe-permission-p (params)
+  "Return non-nil when PARAMS is strictly a built-in read-only safe tool.
+Ignores user-customizable `emash-auto-approve-safe-*' settings and rejects
+all shell commands and write/execute tools."
+  (let* ((ctx (codebuddy-emash--permission-context params))
+         (kind (and (stringp (plist-get ctx :kind))
+                    (downcase (plist-get ctx :kind))))
+         (tool-name (and (stringp (plist-get ctx :tool-name))
+                         (downcase (plist-get ctx :tool-name))))
+         (inferred (and tool-name
+                        (codebuddy-emash-session--infer-tool-kind tool-name)))
+         (cmd (plist-get ctx :cmd)))
+    (and (null cmd)
+         (not (member kind '("edit" "execute" "bash" "shell" "fetch")))
+         (not (member inferred '("edit" "execute" "fetch")))
+         (or (member kind '("read" "search"))
+             (member tool-name codebuddy-emash--readonly-safe-tools)))))
+
 (defun codebuddy-emash--should-auto-approve-p (params policy)
   "Return non-nil if ACP permission PARAMS auto-approves under POLICY."
   (let* ((ctx (codebuddy-emash--permission-context params))
@@ -734,8 +756,8 @@ STATUS restricts `content' fallback to finished states."
                   (codebuddy-emash-acp-reply-permission conn req-id oid)
                 (codebuddy-emash-acp-reply-permission-cancelled conn req-id)))
           (quit
-           (codebuddy-emash-acp-reply-permission-cancelled conn req-id))))
-      (codebuddy-emash--agent-resume-progress (plist-get item :buffer)))))
+           (codebuddy-emash-acp-reply-permission-cancelled conn req-id)))))
+    (codebuddy-emash--agent-resume-progress (plist-get item :buffer))))
 
 (defun codebuddy-emash-input-handle-permission (conn req-id params)
   "Handle ACP `session/request_permission' via shared composer queue."
@@ -762,7 +784,7 @@ STATUS restricts `content' fallback to finished states."
                          (codebuddy-emash--pick-allow-option params))))
     (cond
      (delegated-readonly-p
-      (let ((ro-allow (and (codebuddy-emash--should-auto-approve-p params 'rules)
+      (let ((ro-allow (and (codebuddy-emash--readonly-safe-permission-p params)
                            (codebuddy-emash--pick-allow-option params))))
         (if ro-allow
             (codebuddy-emash-acp-reply-permission conn req-id ro-allow)

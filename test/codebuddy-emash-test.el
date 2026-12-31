@@ -730,6 +730,27 @@
                                       (alist-get 'outcome (alist-get 'result (car sent))))
                            "reject"))
             (should (eq (emash-agent-task-status job) 'running))
+            ;; Third permission with empty options replies cancelled and resumes `running'
+            (codebuddy-emash-input-handle-permission
+             conn 103
+             (codebuddy-emash-test--ht
+              "sessionId" "sid-cb-ww"
+              "toolCall" (codebuddy-emash-test--ht
+                          "toolCallId" "tc-empty"
+                          "title" "Empty options"
+                          "_meta" (codebuddy-emash-test--ht
+                                   "codebuddy.ai/toolName" "Edit"))
+              "options" []))
+            (should (eq (emash-agent-task-status job) 'waiting-user))
+            (with-current-buffer (emash-agent-task-buffer job)
+              (let ((emash-composer-permission-reader
+                     (lambda (&rest _) (error "Reader must not be called"))))
+                (codebuddy-emash-answer-permission)))
+            (should (equal (alist-get 'outcome
+                                      (alist-get 'outcome (alist-get 'result (car sent))))
+                           "cancelled"))
+            (should (= (emash-composer-pending-count (emash-agent-task-buffer job)) 0))
+            (should (eq (emash-agent-task-status job) 'running))
             ;; Streaming chunks settle on `end_turn'
             (with-current-buffer (emash-agent-task-buffer job)
               (codebuddy-emash-render-handle-update
@@ -908,6 +929,77 @@
                                                               (car (funcall (plist-get r1 :sent))))))
                              "cancelled"))
               (should (= (emash-composer-pending-count (emash-agent-task-buffer job1)) 0))
+              ;; Relaxed user auto-approve lists must NOT weaken `read-only' gating
+              (let ((emash-auto-approve-safe-tools
+                     '("read" "grep" "glob" "search" "edit" "execute" "other"))
+                    (emash-auto-approve-safe-command-prefixes
+                     '("ls" "git status" "echo" "rm")))
+                ;; Shell command `ls' must still be rejected
+                (codebuddy-emash-input-handle-permission
+                 conn1 204
+                 (codebuddy-emash-test--ht
+                  "sessionId" "sid-ro-1"
+                  "toolCall" (codebuddy-emash-test--ht
+                              "toolCallId" "tc-bash-ls"
+                              "rawInput" (codebuddy-emash-test--ht "command" "ls")
+                              "_meta" (codebuddy-emash-test--ht
+                                       "codebuddy.ai/toolName" "Bash"))
+                  "options" (vector
+                             (codebuddy-emash-test--ht "optionId" "allow"
+                                                       "kind" "allow_once"
+                                                       "name" "Allow")
+                             (codebuddy-emash-test--ht "optionId" "reject"
+                                                       "kind" "reject_once"
+                                                       "name" "Reject"))))
+                (should (equal (alist-get 'optionId
+                                          (alist-get 'outcome
+                                                     (alist-get 'result
+                                                                (car (funcall (plist-get r1 :sent))))))
+                               "reject"))
+                ;; Edit tool must still be rejected
+                (codebuddy-emash-input-handle-permission
+                 conn1 205
+                 (codebuddy-emash-test--ht
+                  "sessionId" "sid-ro-1"
+                  "toolCall" (codebuddy-emash-test--ht
+                              "toolCallId" "tc-edit-relaxed"
+                              "_meta" (codebuddy-emash-test--ht
+                                       "codebuddy.ai/toolName" "Edit"))
+                  "options" (vector
+                             (codebuddy-emash-test--ht "optionId" "allow"
+                                                       "kind" "allow_once"
+                                                       "name" "Allow")
+                             (codebuddy-emash-test--ht "optionId" "reject"
+                                                       "kind" "reject_once"
+                                                       "name" "Reject"))))
+                (should (equal (alist-get 'optionId
+                                          (alist-get 'outcome
+                                                     (alist-get 'result
+                                                                (car (funcall (plist-get r1 :sent))))))
+                               "reject"))
+                ;; Unknown/custom tool must still be rejected
+                (codebuddy-emash-input-handle-permission
+                 conn1 206
+                 (codebuddy-emash-test--ht
+                  "sessionId" "sid-ro-1"
+                  "toolCall" (codebuddy-emash-test--ht
+                              "toolCallId" "tc-custom"
+                              "_meta" (codebuddy-emash-test--ht
+                                       "codebuddy.ai/toolName" "CustomWrite"))
+                  "options" (vector
+                             (codebuddy-emash-test--ht "optionId" "allow"
+                                                       "kind" "allow_once"
+                                                       "name" "Allow")
+                             (codebuddy-emash-test--ht "optionId" "reject"
+                                                       "kind" "reject_once"
+                                                       "name" "Reject"))))
+                (should (equal (alist-get 'optionId
+                                          (alist-get 'outcome
+                                                     (alist-get 'result
+                                                                (car (funcall (plist-get r1 :sent))))))
+                               "reject"))
+                (should (= (emash-composer-pending-count (emash-agent-task-buffer job1)) 0))
+                (should (eq (emash-agent-task-status job1) 'running)))
               ;; Elicitation auto-declines without queuing or blocking
               (codebuddy-emash-input-handle-elicitation
                conn1 301

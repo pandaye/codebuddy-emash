@@ -78,6 +78,16 @@ When nil, keeps the server default."
 (defvar-local codebuddy-emash--turn-usage-by-msg nil
   "Hash-table mapping messageId to (TOTAL . OUTPUT) tokens in active turn.")
 
+(defvar-local codebuddy-emash--agent-round nil
+  "Active Emash delegation round number in this chat buffer, or nil.")
+
+(defvar-local codebuddy-emash--agent-answer ""
+  "Accumulated assistant message text for the active delegated round.")
+
+(defconst codebuddy-emash--silent-allow-modes
+  '("auto" "acceptEdits" "accept-edits" "bypassPermissions" "dontAsk")
+  "ACP permission mode values that silently approve edits or commands.")
+
 ;;; Major mode
 
 (defvar codebuddy-emash-mode-map
@@ -568,6 +578,11 @@ STATUS restricts `content' fallback to finished states."
          (let* ((content (emash-hash-get upd "content"))
                 (text (codebuddy-emash--non-null
                        (emash-hash-get content "text"))))
+           (when (and emash-agent-current
+                      codebuddy-emash--agent-round
+                      (stringp text))
+             (setq codebuddy-emash--agent-answer
+                   (concat (or codebuddy-emash--agent-answer "") text)))
            (emash-transcript-assistant-chunk text)))
         ((or "tool_call" "tool_call_update")
          (codebuddy-emash-render-tool-update upd))
@@ -651,6 +666,32 @@ STATUS restricts `content' fallback to finished states."
               (unless allow-any (setq allow-any oid))))))))
     (or allow-once allow-any)))
 
+(defun codebuddy-emash--pick-reject-option (params)
+  "Return the best reject `optionId' from permission PARAMS, or nil."
+  (let ((options (emash-hash-get params "options"))
+        (reject-once nil)
+        (reject-any nil))
+    (when (sequencep options)
+      (seq-doseq (opt options)
+        (let ((kind (emash-hash-get opt "kind"))
+              (oid (emash-hash-get opt "optionId")))
+          (when oid
+            (cond
+             ((equal kind "reject_once") (unless reject-once (setq reject-once oid)))
+             ((and (stringp kind) (string-prefix-p "reject" kind))
+              (unless reject-any (setq reject-any oid))))))))
+    (or reject-once reject-any)))
+
+(defun codebuddy-emash--agent-resume-progress (chat-buf)
+  "Resume delegated job in CHAT-BUF to `running' when no interactions remain."
+  (when (buffer-live-p chat-buf)
+    (with-current-buffer chat-buf
+      (when-let* ((job emash-agent-current)
+                  (round codebuddy-emash--agent-round))
+        (when (and (eq (emash-agent-task-status job) 'waiting-user)
+                   (zerop (emash-composer-pending-count chat-buf)))
+          (emash-agent-update job round 'progress))))))
+
 (defun codebuddy-emash--should-auto-approve-p (params policy)
   "Return non-nil if ACP permission PARAMS auto-approves under POLICY."
   (let* ((ctx (codebuddy-emash--permission-context params))
@@ -693,7 +734,8 @@ STATUS restricts `content' fallback to finished states."
                   (codebuddy-emash-acp-reply-permission conn req-id oid)
                 (codebuddy-emash-acp-reply-permission-cancelled conn req-id)))
           (quit
-           (codebuddy-emash-acp-reply-permission-cancelled conn req-id)))))))
+           (codebuddy-emash-acp-reply-permission-cancelled conn req-id))))
+      (codebuddy-emash--agent-resume-progress (plist-get item :buffer)))))
 
 (defun codebuddy-emash-input-handle-permission (conn req-id params)
   "Handle ACP `session/request_permission' via shared composer queue."
@@ -702,14 +744,34 @@ STATUS restricts `content' fallback to finished states."
          (chat-buf (plist-get ctx :buffer))
          (title (plist-get ctx :title))
          (cmd (plist-get ctx :cmd))
-         (policy (if (buffer-live-p chat-buf)
-                     (buffer-local-value 'emash-auto-approve-policy chat-buf)
-                   emash-auto-approve-policy))
+         (delegated-job (and (buffer-live-p chat-buf)
+                             (buffer-local-value 'emash-agent-current chat-buf)))
+         (delegated-access (and delegated-job
+                                (or (plist-get (emash-agent-task-profile delegated-job) :access)
+                                    'read-only)))
+         (delegated-readonly-p (eq delegated-access 'read-only))
+         (delegated-round (and delegated-job
+                               (buffer-local-value 'codebuddy-emash--agent-round chat-buf)))
+         (policy (cond
+                  (delegated-job nil)
+                  ((buffer-live-p chat-buf)
+                   (buffer-local-value 'emash-auto-approve-policy chat-buf))
+                  (t emash-auto-approve-policy)))
          (allow-oid (and policy
                          (codebuddy-emash--should-auto-approve-p params policy)
                          (codebuddy-emash--pick-allow-option params))))
-    (if allow-oid
-        (codebuddy-emash-acp-reply-permission conn req-id allow-oid)
+    (cond
+     (delegated-readonly-p
+      (let ((ro-allow (and (codebuddy-emash--should-auto-approve-p params 'rules)
+                           (codebuddy-emash--pick-allow-option params))))
+        (if ro-allow
+            (codebuddy-emash-acp-reply-permission conn req-id ro-allow)
+          (if-let* ((reject-oid (codebuddy-emash--pick-reject-option params)))
+              (codebuddy-emash-acp-reply-permission conn req-id reject-oid)
+            (codebuddy-emash-acp-reply-permission-cancelled conn req-id)))))
+     (allow-oid
+      (codebuddy-emash-acp-reply-permission conn req-id allow-oid))
+     (t
       (let* ((options (emash-hash-get params "options"))
              (choices nil)
              (detail (if (and cmd (not (equal cmd title))
@@ -724,6 +786,9 @@ STATUS restricts `content' fallback to finished states."
               (when oid
                 (push (cons name oid) choices)))))
         (setq choices (nreverse choices))
+        (when (and delegated-job delegated-round
+                   (emash-agent-active-p delegated-job delegated-round))
+          (emash-agent-update delegated-job delegated-round 'permission))
         (emash-composer-enqueue-or-prompt
          (list :id req-id
                :tag 'codebuddy
@@ -732,6 +797,7 @@ STATUS restricts `content' fallback to finished states."
                :params params
                :session-id sid
                :buffer chat-buf
+               :round delegated-round
                :title title
                :detail detail
                :choices choices
@@ -740,20 +806,22 @@ STATUS restricts `content' fallback to finished states."
                               (when (codebuddy-emash-acp-live-p conn)
                                 (if oid
                                     (codebuddy-emash-acp-reply-permission conn req-id oid)
-                                  (codebuddy-emash-acp-reply-permission-cancelled conn req-id))))
+                                  (codebuddy-emash-acp-reply-permission-cancelled conn req-id)))
+                              (codebuddy-emash--agent-resume-progress chat-buf))
                :prompt-fn #'codebuddy-emash--prompt-permission-item
                :cancel-fn (lambda (it)
                             (when (codebuddy-emash-acp-live-p (plist-get it :conn))
                               (codebuddy-emash-acp-reply-permission-cancelled
                                (plist-get it :conn) (plist-get it :id))))
                :auto-approve-fn (lambda (it pol)
-                                  (when-let* ((p (plist-get it :params))
-                                              ((codebuddy-emash--should-auto-approve-p p pol))
-                                              (oid (codebuddy-emash--pick-allow-option p)))
-                                    (codebuddy-emash-acp-reply-permission
-                                     (plist-get it :conn) (plist-get it :id) oid)
-                                    t)))
-         (functionp emash-composer-permission-reader))))))
+                                  (unless delegated-job
+                                    (when-let* ((p (plist-get it :params))
+                                                ((codebuddy-emash--should-auto-approve-p p pol))
+                                                (oid (codebuddy-emash--pick-allow-option p)))
+                                      (codebuddy-emash-acp-reply-permission
+                                       (plist-get it :conn) (plist-get it :id) oid)
+                                      t))))
+         (functionp emash-composer-permission-reader)))))))
 
 (defun codebuddy-emash--read-elicitation-field (key spec)
   "Prompt user for a single JSON-Schema field KEY described by SPEC."
@@ -823,45 +891,50 @@ STATUS restricts `content' fallback to finished states."
          (codebuddy-emash-acp-reply-elicitation-decline conn req-id))))))
 
 (defun codebuddy-emash-input-handle-elicitation (conn req-id params)
-  "Handle ACP `elicitation/create' via shared composer queue."
+  "Handle ACP `elicitation/create' via shared composer queue.
+Delegated sessions auto-decline immediately so background jobs never stall."
   (let* ((sid (codebuddy-emash--non-null (emash-hash-get params "sessionId")))
-         (chat-buf (and sid (gethash sid codebuddy-emash--chat-buffers)))
-         (title (or (codebuddy-emash--non-null (emash-hash-get params "message"))
-                    "Elicitation"))
-         (url (codebuddy-emash--non-null (emash-hash-get params "url")))
-         (schema (codebuddy-emash--non-null (emash-hash-get params "requestedSchema")))
-         (props (and schema (codebuddy-emash--non-null
-                             (emash-hash-get schema "properties"))))
-         (simple-p (not (and (hash-table-p props) (> (hash-table-count props) 0)))))
-    (emash-composer-enqueue-or-prompt
-     (append
-      (list :id req-id
-            :tag 'codebuddy
-            :conn conn
-            :params params
-            :session-id sid
-            :buffer chat-buf
-            :title title
-            :prompt-fn #'codebuddy-emash--prompt-elicitation-item
-            :cancel-fn (lambda (it)
-                         (when (codebuddy-emash-acp-live-p (plist-get it :conn))
-                           (codebuddy-emash-acp-reply-elicitation-decline
-                            (plist-get it :conn) (plist-get it :id)))))
-      (when simple-p
-        (list :kind 'approval
-              :detail (if (stringp url) (format "%s\n%s" title url) title)
-              :choices '(("Accept" . "accept") ("Decline" . "decline"))
-              :on-decision
-              (lambda (decision)
-                (when (codebuddy-emash-acp-live-p conn)
-                  (if (equal decision "accept")
-                      (progn
-                        (when (stringp url) (browse-url url))
-                        (codebuddy-emash-acp-reply-elicitation
-                         conn req-id '((action . "accept"))))
-                    (codebuddy-emash-acp-reply-elicitation-decline
-                     conn req-id)))))))
-     nil)))
+         (chat-buf (and sid (gethash sid codebuddy-emash--chat-buffers))))
+    (if (and (buffer-live-p chat-buf)
+             (buffer-local-value 'emash-agent-current chat-buf))
+        (when (codebuddy-emash-acp-live-p conn)
+          (codebuddy-emash-acp-reply-elicitation-decline conn req-id))
+      (let* ((title (or (codebuddy-emash--non-null (emash-hash-get params "message"))
+                        "Elicitation"))
+             (url (codebuddy-emash--non-null (emash-hash-get params "url")))
+             (schema (codebuddy-emash--non-null (emash-hash-get params "requestedSchema")))
+             (props (and schema (codebuddy-emash--non-null
+                                 (emash-hash-get schema "properties"))))
+             (simple-p (not (and (hash-table-p props) (> (hash-table-count props) 0)))))
+        (emash-composer-enqueue-or-prompt
+         (append
+          (list :id req-id
+                :tag 'codebuddy
+                :conn conn
+                :params params
+                :session-id sid
+                :buffer chat-buf
+                :title title
+                :prompt-fn #'codebuddy-emash--prompt-elicitation-item
+                :cancel-fn (lambda (it)
+                             (when (codebuddy-emash-acp-live-p (plist-get it :conn))
+                               (codebuddy-emash-acp-reply-elicitation-decline
+                                (plist-get it :conn) (plist-get it :id)))))
+          (when simple-p
+            (list :kind 'approval
+                  :detail (if (stringp url) (format "%s\n%s" title url) title)
+                  :choices '(("Accept" . "accept") ("Decline" . "decline"))
+                  :on-decision
+                  (lambda (decision)
+                    (when (codebuddy-emash-acp-live-p conn)
+                      (if (equal decision "accept")
+                          (progn
+                            (when (stringp url) (browse-url url))
+                            (codebuddy-emash-acp-reply-elicitation
+                             conn req-id '((action . "accept"))))
+                        (codebuddy-emash-acp-reply-elicitation-decline
+                         conn req-id)))))))
+         nil)))))
 
 ;;; Session lifecycle & buffer binding
 
@@ -929,15 +1002,17 @@ STATUS restricts `content' fallback to finished states."
                           (step (cdr rest))))))))
       (step desired))))
 
-(defun codebuddy-emash--bind-session (buf conn session-id cwd &optional title)
-  "Bind chat buffer BUF to CONN and SESSION-ID in CWD."
+(defun codebuddy-emash--bind-session (buf conn session-id cwd &optional title no-topic)
+  "Bind chat buffer BUF to CONN and SESSION-ID in CWD.
+When NO-TOPIC is non-nil, skip attaching the session to Emash Topics."
   (with-current-buffer buf
     (setq default-directory (file-name-as-directory (expand-file-name cwd))
           codebuddy-emash--conn conn
           codebuddy-emash--session-id session-id
           emash-transcript--title title)
     (puthash session-id buf codebuddy-emash--chat-buffers)
-    (emash-topics-attach-buffer 'codebuddy session-id default-directory title)
+    (unless no-topic
+      (emash-topics-attach-buffer 'codebuddy session-id default-directory title))
     (codebuddy-emash-acp-register-session
      conn session-id
      (lambda (upd _params)
@@ -1349,6 +1424,256 @@ With prefix argument ALL, stop all CodeBuddy ACP connections."
     (mapc #'codebuddy-emash-acp-stop conns)
     (message "codebuddy-emash disconnected (%d connection%s)"
              (length conns) (if (= (length conns) 1) "" "s"))))
+
+;;; Emash delegation backend (`emash-agent')
+
+(defun codebuddy-emash--agent-apply-config (buf conn session-id job callback)
+  "Apply JOB profile model, effort, and access mode on BUF/CONN/SESSION-ID.
+Calls CALLBACK as (CALLBACK OK ERROR-CODE)."
+  (let* ((profile (emash-agent-task-profile job))
+         (access (or (plist-get profile :access) 'read-only))
+         (model (or (plist-get profile :model) codebuddy-emash-default-model))
+         (effort (or (plist-get profile :effort) codebuddy-emash-default-effort))
+         (base-steps (delq nil
+                           (list (when model (cons "model" model))
+                                 (when effort (cons "thought_level" effort))))))
+    (cl-labels
+        ((finish-mode ()
+           (if (not (buffer-live-p buf))
+               (funcall callback nil "session_closed")
+             (with-current-buffer buf
+               (let ((cur (or (codebuddy-emash--config-current "mode")
+                              codebuddy-emash--mode-fallback)))
+                 (if (and (eq access 'read-only)
+                          (member cur codebuddy-emash--silent-allow-modes))
+                     (funcall callback nil "unsupported_access")
+                   (funcall callback t nil))))))
+         (try-modes (candidates)
+           (cond
+            ((not (buffer-live-p buf))
+             (funcall callback nil "session_closed"))
+            ((not (codebuddy-emash-acp-live-p conn))
+             (funcall callback nil "connection_closed"))
+            ((null candidates)
+             (finish-mode))
+            (t
+             (with-current-buffer buf
+               (let* ((want (car candidates))
+                      (cur (or (codebuddy-emash--config-current "mode")
+                               codebuddy-emash--mode-fallback))
+                      (opts codebuddy-emash--config-options))
+                 (cond
+                  ((not (codebuddy-emash--config-option-available-p opts "mode" want))
+                   (try-modes (cdr candidates)))
+                  ((equal cur want)
+                   (finish-mode))
+                  (t
+                   (codebuddy-emash-acp-set-config-option
+                    conn session-id "mode" want
+                    (lambda (ok res)
+                      (if (not (buffer-live-p buf))
+                          (funcall callback nil "session_closed")
+                        (if ok
+                            (progn
+                              (with-current-buffer buf
+                                (codebuddy-emash--apply-session-meta res))
+                              (let ((after (with-current-buffer buf
+                                             (or (codebuddy-emash--config-current "mode")
+                                                 codebuddy-emash--mode-fallback))))
+                                (if (and (eq access 'read-only)
+                                         (member after codebuddy-emash--silent-allow-modes))
+                                    (try-modes (cdr candidates))
+                                  (funcall callback t nil))))
+                          (if (eq access 'workspace-write)
+                              (let ((after (with-current-buffer buf
+                                             (or (codebuddy-emash--config-current "mode")
+                                                 codebuddy-emash--mode-fallback))))
+                                (if (member after codebuddy-emash--silent-allow-modes)
+                                    (funcall callback nil "unsupported_access")
+                                  (funcall callback t nil)))
+                            (try-modes (cdr candidates))))))))))))))
+         (step-base (rest)
+           (cond
+            ((not (buffer-live-p buf))
+             (funcall callback nil "session_closed"))
+            ((not (codebuddy-emash-acp-live-p conn))
+             (funcall callback nil "connection_closed"))
+            ((null rest)
+             (try-modes (if (eq access 'read-only)
+                            '("plan" "default")
+                          '("default"))))
+            (t
+             (with-current-buffer buf
+               (let* ((pair (car rest))
+                      (cid (car pair))
+                      (want (cdr pair))
+                      (cur (codebuddy-emash--config-current cid))
+                      (opts codebuddy-emash--config-options))
+                 (if (and want
+                          (not (equal cur want))
+                          (codebuddy-emash--config-option-available-p opts cid want))
+                     (codebuddy-emash-acp-set-config-option
+                      conn session-id cid want
+                      (lambda (ok res)
+                        (when (and ok (buffer-live-p buf))
+                          (with-current-buffer buf
+                            (codebuddy-emash--apply-session-meta res)))
+                        (step-base (cdr rest))))
+                   (step-base (cdr rest)))))))))
+      (step-base base-steps))))
+
+(defun codebuddy-emash-agent-cancel (job n)
+  "Cancel the active turn for delegated JOB round N."
+  (let ((buf (emash-agent-task-buffer job)))
+    (if (not (buffer-live-p buf))
+        (emash-agent-update job n 'cancelled)
+      (with-current-buffer buf
+        (if (and codebuddy-emash--agent-round
+                 (equal codebuddy-emash--agent-round n)
+                 codebuddy-emash--session-id
+                 (codebuddy-emash-acp-live-p codebuddy-emash--conn))
+            (codebuddy-emash-acp-session-cancel
+             codebuddy-emash--conn codebuddy-emash--session-id)
+          (emash-agent-update job n 'cancelled))))))
+
+(defun codebuddy-emash-agent-send (job n text)
+  "Send prompt TEXT for delegated JOB round N on its dedicated ACP connection."
+  (let ((buf (emash-agent-task-buffer job)))
+    (if (not (buffer-live-p buf))
+        (emash-agent-update job n 'error "session_closed")
+      (with-current-buffer buf
+        (cond
+         ((not (emash-agent-active-p job n)) nil)
+         ((or (null codebuddy-emash--session-id)
+              (not (codebuddy-emash-acp-live-p codebuddy-emash--conn)))
+          (emash-agent-update job n 'error "connection_closed"))
+         ((eq (emash-agent-task-status job) 'cancelling)
+          (codebuddy-emash-agent-cancel job n))
+         (t
+          (let ((conn codebuddy-emash--conn)
+                (sid codebuddy-emash--session-id))
+            (setq emash-transcript--busy t
+                  emash-transcript--last-user-text (string-trim text)
+                  codebuddy-emash--turn-usage-by-msg (make-hash-table :test 'equal)
+                  codebuddy-emash--agent-round n
+                  codebuddy-emash--agent-answer "")
+            (emash-transcript-user-message text)
+            (force-mode-line-update)
+            (emash-agent-update job n 'progress)
+            (codebuddy-emash-acp-session-prompt
+             conn sid text
+             (lambda (ok res)
+               (when (buffer-live-p buf)
+                 (with-current-buffer buf
+                   (when (equal n codebuddy-emash--agent-round)
+                     (let ((answer (or codebuddy-emash--agent-answer ""))
+                           (turn-u (codebuddy-emash--sum-turn-usage)))
+                       (setq codebuddy-emash--turn-usage-by-msg
+                             (make-hash-table :test 'equal)
+                             codebuddy-emash--agent-round nil
+                             codebuddy-emash--agent-answer "")
+                       (if ok
+                           (let* ((u (codebuddy-emash--non-null
+                                      (emash-hash-get res "usage")))
+                                  (tot (or (and (hash-table-p u)
+                                                (codebuddy-emash--non-null
+                                                 (emash-hash-get u "totalTokens")))
+                                           (car turn-u)))
+                                  (out (or (and (hash-table-p u)
+                                                (codebuddy-emash--non-null
+                                                 (emash-hash-get u "outputTokens")))
+                                           (cdr turn-u)))
+                                  (stop (codebuddy-emash--non-null
+                                         (emash-hash-get res "stopReason"))))
+                             (emash-transcript-finish-turn
+                              tot out stop '("end_turn"))
+                             (cond
+                              ((equal stop "end_turn")
+                               (emash-agent-update job n 'completed answer))
+                              ((equal stop "cancelled")
+                               (emash-agent-update job n 'cancelled))
+                              (t
+                               (emash-agent-update
+                                job n 'error (or stop "unexpected_stop_reason")))))
+                         (let ((msg (codebuddy-emash-acp-error-message res)))
+                           (emash-transcript-error msg)
+                           (emash-agent-update job n 'error msg))))))))))))))))
+
+(defun codebuddy-emash-agent-start (job n text)
+  "Start an isolated CodeBuddy ACP session for delegated JOB round N with TEXT."
+  (let* ((dir (expand-file-name (emash-agent-task-cwd job)))
+         (role (emash-agent-task-name job))
+         (raw-title (emash-agent-task-title job))
+         (title (if (and (stringp raw-title)
+                         (not (string-empty-p raw-title))
+                         (not (equal raw-title role)))
+                    (format "[%s] %s" role raw-title)
+                  role))
+         (conn (codebuddy-emash--start-connection dir)))
+    (codebuddy-emash-acp-initialize
+     conn
+     (lambda (ok result)
+       (cond
+        ((not (emash-agent-active-p job n))
+         (codebuddy-emash-acp-stop conn)
+         (when (eq (emash-agent-task-status job) 'cancelling)
+           (emash-agent-update job n 'cancelled)))
+        ((not ok)
+         (codebuddy-emash-acp-stop conn)
+         (emash-agent-update
+          job n 'error (or (codebuddy-emash-acp-error-message result) "init_failed")))
+        (t
+         (codebuddy-emash-acp-session-new
+          conn dir
+          (lambda (new-ok res)
+            (let ((sid (and new-ok (codebuddy-emash--non-null
+                                    (emash-hash-get res "sessionId")))))
+              (cond
+               ((not (emash-agent-active-p job n))
+                (codebuddy-emash-acp-stop conn)
+                (when (eq (emash-agent-task-status job) 'cancelling)
+                  (emash-agent-update job n 'cancelled)))
+               ((not new-ok)
+                (codebuddy-emash-acp-stop conn)
+                (emash-agent-update
+                 job n 'error (or (codebuddy-emash-acp-error-message res)
+                                  "session_new_failed")))
+               ((not (and (stringp sid) (not (string-empty-p sid))))
+                (codebuddy-emash-acp-stop conn)
+                (emash-agent-update job n 'error "missing_session_id"))
+               (t
+                (let ((buf (codebuddy-emash--prepare-chat-buffer sid dir title)))
+                  (with-current-buffer buf
+                    (emash-agent-bind job)
+                    (setq-local emash-auto-approve-policy nil)
+                    (setf (emash-agent-task-session job) sid))
+                  (codebuddy-emash--bind-session buf conn sid dir title t)
+                  (with-current-buffer buf
+                    (codebuddy-emash--apply-session-meta res))
+                  (codebuddy-emash--agent-apply-config
+                   buf conn sid job
+                   (lambda (cfg-ok cfg-err)
+                     (cond
+                      ((not (emash-agent-active-p job n))
+                       (codebuddy-emash-acp-stop conn)
+                       (when (eq (emash-agent-task-status job) 'cancelling)
+                         (emash-agent-update job n 'cancelled)))
+                      ((not cfg-ok)
+                       (codebuddy-emash-acp-stop conn)
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf
+                           (emash-transcript-error (or cfg-err "config_failed"))))
+                       (emash-agent-update job n 'error (or cfg-err "config_failed")))
+                      (t
+                       (codebuddy-emash-agent-send job n text)))))))))))))))))
+
+(emash-agent-register-backend
+ 'codebuddy
+ :access-modes '(read-only workspace-write)
+ :available (lambda () (and (executable-find codebuddy-emash-executable) t))
+ :start #'codebuddy-emash-agent-start
+ :send #'codebuddy-emash-agent-send
+ :cancel #'codebuddy-emash-agent-cancel)
 
 (emash-topics-register-backend 'codebuddy
                                :label "CodeBuddy"

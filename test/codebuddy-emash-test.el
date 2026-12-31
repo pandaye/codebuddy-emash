@@ -575,5 +575,377 @@
       (should (string-match-p "Session One" txt))
       (should (string-match-p "Session Two" txt)))))
 
+(ert-deftest codebuddy-emash-test-agent-workspace-write-roundtrip ()
+  "Verify `codebuddy' delegation supports `workspace-write' roundtrip and cancel."
+  (let* ((backend (alist-get 'codebuddy emash-agent--backends))
+         (codebuddy-emash-acp--connections (make-hash-table :test 'eq))
+         (codebuddy-emash--chat-buffers (make-hash-table :test 'equal))
+         (emash-agent--tasks (make-hash-table :test 'equal))
+         (emash-composer--pending-interactions nil)
+         (emash-permission-prompt-policy 'always-queue)
+         (emash-auto-approve-policy 'all)
+         (codebuddy-emash-default-mode "bypassPermissions")
+         (sent nil)
+         (config-calls nil)
+         (prompt-calls nil)
+         (started 0)
+         (conn nil)
+         (job (make-emash-agent-task
+               :id "task-cb-ww"
+               :name "cb-writer"
+               :role "cb-writer"
+               :profile '(:backend codebuddy :access workspace-write :role "cb-writer")
+               :cwd (file-name-as-directory (expand-file-name temporary-file-directory))
+               :title "Write test"
+               :round 1
+               :last 1
+               :status 'starting)))
+    (should backend)
+    (should (equal (plist-get backend :access-modes) '(read-only workspace-write)))
+    (puthash (emash-agent-task-id job) job emash-agent--tasks)
+    (emash-agent--save job 1 'starting)
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (&rest _) "/tmp/codebuddy"))
+              ((symbol-function 'codebuddy-emash-acp-start)
+               (lambda (&rest args)
+                 (cl-incf started)
+                 (setq conn (codebuddy-emash-acp--make-conn
+                             :cwd (plist-get args :cwd)
+                             :permission-handler (plist-get args :permission-handler)
+                             :elicitation-handler (plist-get args :elicitation-handler)
+                             :session-handlers (make-hash-table :test 'equal)
+                             :pending (make-hash-table :test 'equal)
+                             :send-fn (lambda (line)
+                                        (push (json-parse-string line :object-type 'alist)
+                                              sent))))
+                 conn))
+              ((symbol-function 'codebuddy-emash-acp-initialize)
+               (lambda (c cb)
+                 (setf (codebuddy-emash-acp-conn-initialized c) t)
+                 (funcall cb t c)))
+              ((symbol-function 'codebuddy-emash-acp-session-new)
+               (lambda (_c _cwd cb)
+                 (funcall cb t
+                          (codebuddy-emash-test--ht
+                           "sessionId" "sid-cb-ww"
+                           "configOptions"
+                           (vector
+                            (codebuddy-emash-test--ht
+                             "id" "mode" "type" "select"
+                             "currentValue" "bypassPermissions"
+                             "options"
+                             (vector
+                              (codebuddy-emash-test--ht "value" "default")
+                              (codebuddy-emash-test--ht "value" "auto")
+                              (codebuddy-emash-test--ht "value" "bypassPermissions"))))))))
+              ((symbol-function 'codebuddy-emash-acp-set-config-option)
+               (lambda (_c _sid cid val cb &optional _type)
+                 (push (cons cid val) config-calls)
+                 (funcall cb t
+                          (codebuddy-emash-test--ht
+                           "configOptions"
+                           (vector
+                            (codebuddy-emash-test--ht
+                             "id" "mode" "type" "select"
+                             "currentValue" val
+                             "options"
+                             (vector
+                              (codebuddy-emash-test--ht "value" "default")
+                              (codebuddy-emash-test--ht "value" "auto")
+                              (codebuddy-emash-test--ht "value" "bypassPermissions"))))))))
+              ((symbol-function 'codebuddy-emash-acp-session-prompt)
+               (lambda (_c sid text cb)
+                 (push (list sid text cb) prompt-calls))))
+      (unwind-protect
+          (progn
+            (let ((listed (plist-get (emash-agent-list) :backends)))
+              (should (cl-some (lambda (b)
+                                 (and (equal (plist-get b :backend) "codebuddy")
+                                      (equal (plist-get b :access_modes)
+                                             ["read-only" "workspace-write"])))
+                               listed)))
+            (codebuddy-emash-agent-start job 1 "Edit foo.el")
+            (should (= started 1))
+            (should (buffer-live-p (emash-agent-task-buffer job)))
+            (with-current-buffer (emash-agent-task-buffer job)
+              (should (eq emash-agent-current job))
+              (should (local-variable-p 'emash-auto-approve-policy))
+              (should-not emash-auto-approve-policy))
+            (should (equal (nreverse config-calls) '(("mode" . "default"))))
+            (should (eq (emash-agent-task-status job) 'running))
+            (should (= (length prompt-calls) 1))
+            ;; Permission queues even when global auto-approve policy is `all'
+            (codebuddy-emash-input-handle-permission
+             conn 101
+             (codebuddy-emash-test--ht
+              "sessionId" "sid-cb-ww"
+              "toolCall" (codebuddy-emash-test--ht
+                          "toolCallId" "tc-edit"
+                          "title" "Edit foo.el"
+                          "_meta" (codebuddy-emash-test--ht
+                                   "codebuddy.ai/toolName" "Edit"))
+              "options" (vector
+                         (codebuddy-emash-test--ht "optionId" "allow"
+                                                   "kind" "allow_once"
+                                                   "name" "Allow")
+                         (codebuddy-emash-test--ht "optionId" "reject"
+                                                   "kind" "reject_once"
+                                                   "name" "Reject"))))
+            (should (eq (emash-agent-task-status job) 'waiting-user))
+            (should (equal (plist-get (gethash 1 (emash-agent-task-history job)) :reason)
+                           "permission"))
+            (should (= (emash-composer-pending-count (emash-agent-task-buffer job)) 1))
+            ;; Resolve via reader -> resumes `running'
+            (with-current-buffer (emash-agent-task-buffer job)
+              (let ((emash-composer-permission-reader (lambda (&rest _) "Allow")))
+                (codebuddy-emash-answer-permission)))
+            (should (equal (alist-get 'optionId
+                                      (alist-get 'outcome (alist-get 'result (car sent))))
+                           "allow"))
+            (should (= (emash-composer-pending-count (emash-agent-task-buffer job)) 0))
+            (should (eq (emash-agent-task-status job) 'running))
+            ;; Second permission resolved via `:on-decision' (popup path) -> resumes `running'
+            (codebuddy-emash-input-handle-permission
+             conn 102
+             (codebuddy-emash-test--ht
+              "sessionId" "sid-cb-ww"
+              "toolCall" (codebuddy-emash-test--ht
+                          "toolCallId" "tc-edit-2"
+                          "title" "Edit bar.el"
+                          "_meta" (codebuddy-emash-test--ht
+                                   "codebuddy.ai/toolName" "Edit"))
+              "options" (vector
+                         (codebuddy-emash-test--ht "optionId" "allow"
+                                                   "kind" "allow_once"
+                                                   "name" "Allow")
+                         (codebuddy-emash-test--ht "optionId" "reject"
+                                                   "kind" "reject_once"
+                                                   "name" "Reject"))))
+            (should (eq (emash-agent-task-status job) 'waiting-user))
+            (let ((item (car emash-composer--pending-interactions)))
+              (setq emash-composer--pending-interactions
+                    (delq item emash-composer--pending-interactions))
+              (funcall (plist-get item :on-decision) "reject"))
+            (should (equal (alist-get 'optionId
+                                      (alist-get 'outcome (alist-get 'result (car sent))))
+                           "reject"))
+            (should (eq (emash-agent-task-status job) 'running))
+            ;; Streaming chunks settle on `end_turn'
+            (with-current-buffer (emash-agent-task-buffer job)
+              (codebuddy-emash-render-handle-update
+               (codebuddy-emash-test--ht
+                "sessionUpdate" "agent_message_chunk"
+                "content" (codebuddy-emash-test--ht "text" "hello ")))
+              (codebuddy-emash-render-handle-update
+               (codebuddy-emash-test--ht
+                "sessionUpdate" "agent_message_chunk"
+                "content" (codebuddy-emash-test--ht "text" "world"))))
+            (funcall (nth 2 (car prompt-calls)) t
+                     (codebuddy-emash-test--ht "stopReason" "end_turn"))
+            (should (eq (emash-agent-task-status job) 'completed))
+            (should (equal (emash-agent-task-result job) "hello world"))
+            ;; Round 2 cancel
+            (setf (emash-agent-task-round job) 2
+                  (emash-agent-task-last job) 2
+                  (emash-agent-task-status job) 'running)
+            (emash-agent--save job 2 'running)
+            (codebuddy-emash-agent-send job 2 "Second turn")
+            (should (= (length prompt-calls) 2))
+            (codebuddy-emash-agent-cancel job 2)
+            (should (equal (alist-get 'method (car sent)) "session/cancel"))
+            (funcall (nth 2 (car prompt-calls)) t
+                     (codebuddy-emash-test--ht "stopReason" "cancelled"))
+            (should (eq (emash-agent-task-status job) 'cancelled)))
+        (when (buffer-live-p (emash-agent-task-buffer job))
+          (kill-buffer (emash-agent-task-buffer job)))))))
+
+(ert-deftest codebuddy-emash-test-agent-readonly-and-elicitation ()
+  "Verify `read-only' mode fallback, fail-closed, tool gating, and elicitation decline."
+  (let* ((codebuddy-emash-acp--connections (make-hash-table :test 'eq))
+         (codebuddy-emash--chat-buffers (make-hash-table :test 'equal))
+         (emash-agent--tasks (make-hash-table :test 'equal))
+         (emash-composer--pending-interactions nil)
+         (emash-permission-prompt-policy 'always-queue))
+    ;; Helper to start a read-only job with supplied mode options
+    (cl-flet ((run-ro-start
+               (id sid cur-mode mode-vals)
+               (let ((sent nil)
+                     (config-calls nil)
+                     (prompt-calls nil)
+                     (conn nil)
+                     (job (make-emash-agent-task
+                           :id id :name "cb-ro" :role "cb-ro"
+                           :profile '(:backend codebuddy :access read-only :role "cb-ro")
+                           :cwd (file-name-as-directory
+                                 (expand-file-name temporary-file-directory))
+                           :title "Review" :round 1 :last 1 :status 'starting)))
+                 (puthash id job emash-agent--tasks)
+                 (emash-agent--save job 1 'starting)
+                 (cl-letf (((symbol-function 'codebuddy-emash-acp-start)
+                            (lambda (&rest args)
+                              (setq conn (codebuddy-emash-acp--make-conn
+                                          :cwd (plist-get args :cwd)
+                                          :permission-handler (plist-get args :permission-handler)
+                                          :elicitation-handler (plist-get args :elicitation-handler)
+                                          :session-handlers (make-hash-table :test 'equal)
+                                          :pending (make-hash-table :test 'equal)
+                                          :send-fn (lambda (line)
+                                                     (push (json-parse-string line :object-type 'alist)
+                                                           sent))))
+                              conn))
+                           ((symbol-function 'codebuddy-emash-acp-initialize)
+                            (lambda (c cb)
+                              (setf (codebuddy-emash-acp-conn-initialized c) t)
+                              (funcall cb t c)))
+                           ((symbol-function 'codebuddy-emash-acp-session-new)
+                            (lambda (_c _cwd cb)
+                              (funcall cb t
+                                       (codebuddy-emash-test--ht
+                                        "sessionId" sid
+                                        "configOptions"
+                                        (vector
+                                         (codebuddy-emash-test--ht
+                                          "id" "mode" "type" "select"
+                                          "currentValue" cur-mode
+                                          "options"
+                                          (vconcat
+                                           (mapcar (lambda (v)
+                                                     (codebuddy-emash-test--ht "value" v))
+                                                   mode-vals))))))))
+                           ((symbol-function 'codebuddy-emash-acp-set-config-option)
+                            (lambda (_c _sid cid val cb &optional _type)
+                              (push (cons cid val) config-calls)
+                              (funcall cb t
+                                       (codebuddy-emash-test--ht
+                                        "configOptions"
+                                        (vector
+                                         (codebuddy-emash-test--ht
+                                          "id" "mode" "type" "select"
+                                          "currentValue" val
+                                          "options"
+                                          (vconcat
+                                           (mapcar (lambda (v)
+                                                     (codebuddy-emash-test--ht "value" v))
+                                                   mode-vals))))))))
+                           ((symbol-function 'codebuddy-emash-acp-session-prompt)
+                            (lambda (_c _sid text cb)
+                              (push (cons text cb) prompt-calls))))
+                   (codebuddy-emash-agent-start job 1 "Inspect repo"))
+                 (list :job job :conn conn :sent (lambda () sent)
+                       :configs (nreverse config-calls) :prompts prompt-calls))))
+      ;; 1) Prefers "plan" over "default"
+      (let* ((r1 (run-ro-start "ro-1" "sid-ro-1" "bypassPermissions"
+                               '("plan" "default" "bypassPermissions")))
+             (job1 (plist-get r1 :job))
+             (conn1 (plist-get r1 :conn)))
+        (unwind-protect
+            (progn
+              (should (equal (plist-get r1 :configs) '(("mode" . "plan"))))
+              (should (eq (emash-agent-task-status job1) 'running))
+              ;; Safe read-only tools auto-allow without queuing
+              (codebuddy-emash-input-handle-permission
+               conn1 201
+               (codebuddy-emash-test--ht
+                "sessionId" "sid-ro-1"
+                "toolCall" (codebuddy-emash-test--ht
+                            "toolCallId" "tc-read"
+                            "_meta" (codebuddy-emash-test--ht
+                                     "codebuddy.ai/toolName" "Read"))
+                "options" (vector
+                           (codebuddy-emash-test--ht "optionId" "allow"
+                                                     "kind" "allow_once"
+                                                     "name" "Allow")
+                           (codebuddy-emash-test--ht "optionId" "reject"
+                                                     "kind" "reject_once"
+                                                     "name" "Reject"))))
+              (should (equal (alist-get 'optionId
+                                        (alist-get 'outcome
+                                                   (alist-get 'result
+                                                              (car (funcall (plist-get r1 :sent))))))
+                             "allow"))
+              (should (= (emash-composer-pending-count (emash-agent-task-buffer job1)) 0))
+              (should (eq (emash-agent-task-status job1) 'running))
+              ;; Non-read-only tool auto-rejected without queuing
+              (codebuddy-emash-input-handle-permission
+               conn1 202
+               (codebuddy-emash-test--ht
+                "sessionId" "sid-ro-1"
+                "toolCall" (codebuddy-emash-test--ht
+                            "toolCallId" "tc-edit"
+                            "_meta" (codebuddy-emash-test--ht
+                                     "codebuddy.ai/toolName" "Edit"))
+                "options" (vector
+                           (codebuddy-emash-test--ht "optionId" "allow"
+                                                     "kind" "allow_once"
+                                                     "name" "Allow")
+                           (codebuddy-emash-test--ht "optionId" "reject"
+                                                     "kind" "reject_once"
+                                                     "name" "Reject"))))
+              (should (equal (alist-get 'optionId
+                                        (alist-get 'outcome
+                                                   (alist-get 'result
+                                                              (car (funcall (plist-get r1 :sent))))))
+                             "reject"))
+              (should (= (emash-composer-pending-count (emash-agent-task-buffer job1)) 0))
+              (should (eq (emash-agent-task-status job1) 'running))
+              ;; Non-read-only tool without reject option cancels cleanly
+              (codebuddy-emash-input-handle-permission
+               conn1 203
+               (codebuddy-emash-test--ht
+                "sessionId" "sid-ro-1"
+                "toolCall" (codebuddy-emash-test--ht
+                            "toolCallId" "tc-bash"
+                            "rawInput" (codebuddy-emash-test--ht "command" "rm -rf /tmp/x")
+                            "_meta" (codebuddy-emash-test--ht
+                                     "codebuddy.ai/toolName" "Bash"))
+                "options" (vector
+                           (codebuddy-emash-test--ht "optionId" "allow"
+                                                     "kind" "allow_once"
+                                                     "name" "Allow"))))
+              (should (equal (alist-get 'outcome
+                                        (alist-get 'outcome
+                                                   (alist-get 'result
+                                                              (car (funcall (plist-get r1 :sent))))))
+                             "cancelled"))
+              (should (= (emash-composer-pending-count (emash-agent-task-buffer job1)) 0))
+              ;; Elicitation auto-declines without queuing or blocking
+              (codebuddy-emash-input-handle-elicitation
+               conn1 301
+               (codebuddy-emash-test--ht
+                "sessionId" "sid-ro-1"
+                "message" "Need confirmation"))
+              (should (equal (alist-get 'outcome
+                                        (alist-get 'outcome
+                                                   (alist-get 'result
+                                                              (car (funcall (plist-get r1 :sent))))))
+                             "decline"))
+              (should (= (emash-composer-pending-count (emash-agent-task-buffer job1)) 0))
+              (should (eq (emash-agent-task-status job1) 'running)))
+          (when (buffer-live-p (emash-agent-task-buffer job1))
+            (kill-buffer (emash-agent-task-buffer job1)))))
+      ;; 2) Falls back to "default" when "plan" is absent
+      (let* ((r2 (run-ro-start "ro-2" "sid-ro-2" "auto" '("default" "auto")))
+             (job2 (plist-get r2 :job)))
+        (unwind-protect
+            (progn
+              (should (equal (plist-get r2 :configs) '(("mode" . "default"))))
+              (should (eq (emash-agent-task-status job2) 'running)))
+          (when (buffer-live-p (emash-agent-task-buffer job2))
+            (kill-buffer (emash-agent-task-buffer job2)))))
+      ;; 3) Fail-closed with `unsupported_access' when unable to leave silent-allow mode
+      (let* ((r3 (run-ro-start "ro-3" "sid-ro-3" "bypassPermissions"
+                               '("auto" "accept-edits" "dontAsk" "bypassPermissions")))
+             (job3 (plist-get r3 :job))
+             (conn3 (plist-get r3 :conn)))
+        (unwind-protect
+            (progn
+              (should (eq (emash-agent-task-status job3) 'failed))
+              (should (equal (plist-get (gethash 1 (emash-agent-task-history job3)) :error)
+                             "unsupported_access"))
+              (should (codebuddy-emash-acp-conn-closed conn3))
+              (should-not (plist-get r3 :prompts)))
+          (when (buffer-live-p (emash-agent-task-buffer job3))
+            (kill-buffer (emash-agent-task-buffer job3))))))))
+
 (provide 'codebuddy-emash-test)
 ;;; codebuddy-emash-test.el ends here

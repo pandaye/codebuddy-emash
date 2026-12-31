@@ -710,28 +710,50 @@ STATUS restricts `content' fallback to finished states."
                          (codebuddy-emash--pick-allow-option params))))
     (if allow-oid
         (codebuddy-emash-acp-reply-permission conn req-id allow-oid)
-      (emash-composer-enqueue-or-prompt
-       (list :id req-id
-             :tag 'codebuddy
-             :conn conn
-             :params params
-             :session-id sid
-             :buffer chat-buf
-             :title title
-             :cmd cmd
-             :prompt-fn #'codebuddy-emash--prompt-permission-item
-             :cancel-fn (lambda (it)
-                          (when (codebuddy-emash-acp-live-p (plist-get it :conn))
-                            (codebuddy-emash-acp-reply-permission-cancelled
-                             (plist-get it :conn) (plist-get it :id))))
-             :auto-approve-fn (lambda (it pol)
-                                (when-let* ((p (plist-get it :params))
-                                            ((codebuddy-emash--should-auto-approve-p p pol))
-                                            (oid (codebuddy-emash--pick-allow-option p)))
-                                  (codebuddy-emash-acp-reply-permission
-                                   (plist-get it :conn) (plist-get it :id) oid)
-                                  t)))
-       (functionp emash-composer-permission-reader)))))
+      (let* ((options (emash-hash-get params "options"))
+             (choices nil)
+             (detail (if (and cmd (not (equal cmd title))
+                              (not (string-match-p (regexp-quote cmd) title)))
+                         (format "%s\n%s" title cmd)
+                       title)))
+        (when (sequencep options)
+          (seq-doseq (opt options)
+            (let ((name (or (codebuddy-emash--non-null (emash-hash-get opt "name"))
+                            (emash-hash-get opt "optionId")))
+                  (oid (emash-hash-get opt "optionId")))
+              (when oid
+                (push (cons name oid) choices)))))
+        (setq choices (nreverse choices))
+        (emash-composer-enqueue-or-prompt
+         (list :id req-id
+               :tag 'codebuddy
+               :kind 'approval
+               :conn conn
+               :params params
+               :session-id sid
+               :buffer chat-buf
+               :title title
+               :detail detail
+               :choices choices
+               :cmd cmd
+               :on-decision (lambda (oid)
+                              (when (codebuddy-emash-acp-live-p conn)
+                                (if oid
+                                    (codebuddy-emash-acp-reply-permission conn req-id oid)
+                                  (codebuddy-emash-acp-reply-permission-cancelled conn req-id))))
+               :prompt-fn #'codebuddy-emash--prompt-permission-item
+               :cancel-fn (lambda (it)
+                            (when (codebuddy-emash-acp-live-p (plist-get it :conn))
+                              (codebuddy-emash-acp-reply-permission-cancelled
+                               (plist-get it :conn) (plist-get it :id))))
+               :auto-approve-fn (lambda (it pol)
+                                  (when-let* ((p (plist-get it :params))
+                                              ((codebuddy-emash--should-auto-approve-p p pol))
+                                              (oid (codebuddy-emash--pick-allow-option p)))
+                                    (codebuddy-emash-acp-reply-permission
+                                     (plist-get it :conn) (plist-get it :id) oid)
+                                    t)))
+         (functionp emash-composer-permission-reader))))))
 
 (defun codebuddy-emash--read-elicitation-field (key spec)
   "Prompt user for a single JSON-Schema field KEY described by SPEC."
@@ -805,20 +827,40 @@ STATUS restricts `content' fallback to finished states."
   (let* ((sid (codebuddy-emash--non-null (emash-hash-get params "sessionId")))
          (chat-buf (and sid (gethash sid codebuddy-emash--chat-buffers)))
          (title (or (codebuddy-emash--non-null (emash-hash-get params "message"))
-                    "Elicitation")))
+                    "Elicitation"))
+         (url (codebuddy-emash--non-null (emash-hash-get params "url")))
+         (schema (codebuddy-emash--non-null (emash-hash-get params "requestedSchema")))
+         (props (and schema (codebuddy-emash--non-null
+                             (emash-hash-get schema "properties"))))
+         (simple-p (not (and (hash-table-p props) (> (hash-table-count props) 0)))))
     (emash-composer-enqueue-or-prompt
-     (list :id req-id
-           :tag 'codebuddy
-           :conn conn
-           :params params
-           :session-id sid
-           :buffer chat-buf
-           :title title
-           :prompt-fn #'codebuddy-emash--prompt-elicitation-item
-           :cancel-fn (lambda (it)
-                        (when (codebuddy-emash-acp-live-p (plist-get it :conn))
-                          (codebuddy-emash-acp-reply-elicitation-decline
-                           (plist-get it :conn) (plist-get it :id)))))
+     (append
+      (list :id req-id
+            :tag 'codebuddy
+            :conn conn
+            :params params
+            :session-id sid
+            :buffer chat-buf
+            :title title
+            :prompt-fn #'codebuddy-emash--prompt-elicitation-item
+            :cancel-fn (lambda (it)
+                         (when (codebuddy-emash-acp-live-p (plist-get it :conn))
+                           (codebuddy-emash-acp-reply-elicitation-decline
+                            (plist-get it :conn) (plist-get it :id)))))
+      (when simple-p
+        (list :kind 'approval
+              :detail (if (stringp url) (format "%s\n%s" title url) title)
+              :choices '(("Accept" . "accept") ("Decline" . "decline"))
+              :on-decision
+              (lambda (decision)
+                (when (codebuddy-emash-acp-live-p conn)
+                  (if (equal decision "accept")
+                      (progn
+                        (when (stringp url) (browse-url url))
+                        (codebuddy-emash-acp-reply-elicitation
+                         conn req-id '((action . "accept"))))
+                    (codebuddy-emash-acp-reply-elicitation-decline
+                     conn req-id)))))))
      nil)))
 
 ;;; Session lifecycle & buffer binding

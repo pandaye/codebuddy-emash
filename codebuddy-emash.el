@@ -783,6 +783,10 @@ all shell commands and write/execute tools."
                          (codebuddy-emash--should-auto-approve-p params policy)
                          (codebuddy-emash--pick-allow-option params))))
     (cond
+     ((and delegated-job
+           (not (and delegated-round
+                     (emash-agent-active-p delegated-job delegated-round))))
+      (codebuddy-emash-acp-reply-permission-cancelled conn req-id))
      (delegated-readonly-p
       (let ((ro-allow (and (codebuddy-emash--readonly-safe-permission-p params)
                            (codebuddy-emash--pick-allow-option params))))
@@ -1466,8 +1470,7 @@ Calls CALLBACK as (CALLBACK OK ERROR-CODE)."
              (with-current-buffer buf
                (let ((cur (or (codebuddy-emash--config-current "mode")
                               codebuddy-emash--mode-fallback)))
-                 (if (and (eq access 'read-only)
-                          (member cur codebuddy-emash--silent-allow-modes))
+                 (if (member cur codebuddy-emash--silent-allow-modes)
                      (funcall callback nil "unsupported_access")
                    (funcall callback t nil))))))
          (try-modes (candidates)
@@ -1502,9 +1505,10 @@ Calls CALLBACK as (CALLBACK OK ERROR-CODE)."
                               (let ((after (with-current-buffer buf
                                              (or (codebuddy-emash--config-current "mode")
                                                  codebuddy-emash--mode-fallback))))
-                                (if (and (eq access 'read-only)
-                                         (member after codebuddy-emash--silent-allow-modes))
-                                    (try-modes (cdr candidates))
+                                (if (member after codebuddy-emash--silent-allow-modes)
+                                    (if (eq access 'read-only)
+                                        (try-modes (cdr candidates))
+                                      (funcall callback nil "unsupported_access"))
                                   (funcall callback t nil))))
                           (if (eq access 'workspace-write)
                               (let ((after (with-current-buffer buf

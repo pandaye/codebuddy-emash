@@ -1039,5 +1039,183 @@
           (when (buffer-live-p (emash-agent-task-buffer job3))
             (kill-buffer (emash-agent-task-buffer job3))))))))
 
+(ert-deftest codebuddy-emash-test-agent-inactive-permission-cancelled ()
+  "Late permissions on inactive/cancelled delegated rounds reply cancelled."
+  (let* ((codebuddy-emash-acp--connections (make-hash-table :test 'eq))
+         (codebuddy-emash--chat-buffers (make-hash-table :test 'equal))
+         (emash-agent--tasks (make-hash-table :test 'equal))
+         (emash-composer--pending-interactions nil)
+         (emash-permission-prompt-policy 'always-queue))
+    (cl-flet ((make-case (id sid access status round buf-round)
+                (let* ((sent nil)
+                       (conn (codebuddy-emash-acp--make-conn
+                              :cwd temporary-file-directory
+                              :session-handlers (make-hash-table :test 'equal)
+                              :pending (make-hash-table :test 'equal)
+                              :send-fn (lambda (line)
+                                         (push (json-parse-string line :object-type 'alist)
+                                               sent))))
+                       (job (make-emash-agent-task
+                             :id id :name "cb-late" :role "cb-late"
+                             :profile (list :backend 'codebuddy :access access :role "cb-late")
+                             :cwd (file-name-as-directory
+                                   (expand-file-name temporary-file-directory))
+                             :title "Late" :round round :last round :status status))
+                       (buf (generate-new-buffer (format " *cb-%s*" id))))
+                  (puthash id job emash-agent--tasks)
+                  (emash-agent--save job round status)
+                  (with-current-buffer buf
+                    (codebuddy-emash-mode)
+                    (emash-agent-bind job)
+                    (setq codebuddy-emash--conn conn
+                          codebuddy-emash--session-id sid
+                          codebuddy-emash--agent-round buf-round))
+                  (puthash sid buf codebuddy-emash--chat-buffers)
+                  (list :job job :conn conn :buf buf :sent (lambda () sent)))))
+      (let ((c1 (make-case "late-ww" "sid-late-ww" 'workspace-write 'cancelled 1 1))
+            (c2 (make-case "late-ro" "sid-late-ro" 'read-only 'cancelled 1 1))
+            (c3 (make-case "late-nil-round" "sid-late-nil" 'workspace-write 'running 1 nil)))
+        (unwind-protect
+            (progn
+              ;; Cancelled workspace-write job receiving late Edit permission
+              (codebuddy-emash-input-handle-permission
+               (plist-get c1 :conn) 501
+               (codebuddy-emash-test--ht
+                "sessionId" "sid-late-ww"
+                "toolCall" (codebuddy-emash-test--ht
+                            "toolCallId" "tc-late-edit"
+                            "_meta" (codebuddy-emash-test--ht
+                                     "codebuddy.ai/toolName" "Edit"))
+                "options" (vector (codebuddy-emash-test--ht
+                                   "optionId" "allow" "kind" "allow_once" "name" "Allow"))))
+              (should (equal (alist-get 'outcome
+                                        (alist-get 'outcome
+                                                   (alist-get 'result
+                                                              (car (funcall (plist-get c1 :sent))))))
+                             "cancelled"))
+              (should (= (emash-composer-pending-count (plist-get c1 :buf)) 0))
+              (should (eq (emash-agent-task-status (plist-get c1 :job)) 'cancelled))
+              ;; Cancelled read-only job receiving late Read permission must reply cancelled
+              (codebuddy-emash-input-handle-permission
+               (plist-get c2 :conn) 502
+               (codebuddy-emash-test--ht
+                "sessionId" "sid-late-ro"
+                "toolCall" (codebuddy-emash-test--ht
+                            "toolCallId" "tc-late-read"
+                            "_meta" (codebuddy-emash-test--ht
+                                     "codebuddy.ai/toolName" "Read"))
+                "options" (vector (codebuddy-emash-test--ht
+                                   "optionId" "allow" "kind" "allow_once" "name" "Allow"))))
+              (should (equal (alist-get 'outcome
+                                        (alist-get 'outcome
+                                                   (alist-get 'result
+                                                              (car (funcall (plist-get c2 :sent))))))
+                             "cancelled"))
+              (should (= (emash-composer-pending-count (plist-get c2 :buf)) 0))
+              ;; Delegated job with nil round must reply cancelled without queuing
+              (codebuddy-emash-input-handle-permission
+               (plist-get c3 :conn) 503
+               (codebuddy-emash-test--ht
+                "sessionId" "sid-late-nil"
+                "toolCall" (codebuddy-emash-test--ht
+                            "toolCallId" "tc-nil-round"
+                            "_meta" (codebuddy-emash-test--ht
+                                     "codebuddy.ai/toolName" "Edit"))
+                "options" (vector (codebuddy-emash-test--ht
+                                   "optionId" "allow" "kind" "allow_once" "name" "Allow"))))
+              (should (equal (alist-get 'outcome
+                                        (alist-get 'outcome
+                                                   (alist-get 'result
+                                                              (car (funcall (plist-get c3 :sent))))))
+                             "cancelled"))
+              (should (= (emash-composer-pending-count (plist-get c3 :buf)) 0)))
+          (dolist (c (list c1 c2 c3))
+            (when (buffer-live-p (plist-get c :buf))
+              (kill-buffer (plist-get c :buf)))))))))
+
+(ert-deftest codebuddy-emash-test-agent-workspace-write-fails-closed-on-silent-mode ()
+  "Verify `workspace-write' fails closed when unable to leave silent-allow mode."
+  (let* ((codebuddy-emash-acp--connections (make-hash-table :test 'eq))
+         (codebuddy-emash--chat-buffers (make-hash-table :test 'equal))
+         (emash-agent--tasks (make-hash-table :test 'equal))
+         (emash-composer--pending-interactions nil)
+         (codebuddy-emash-default-model nil)
+         (codebuddy-emash-default-effort nil))
+    (cl-flet ((run-ww-start (id sid cur-mode mode-vals set-return-mode)
+                (let ((prompt-calls nil)
+                      (conn nil)
+                      (job (make-emash-agent-task
+                            :id id :name "cb-ww-silent" :role "cb-ww-silent"
+                            :profile '(:backend codebuddy :access workspace-write :role "cb-ww-silent")
+                            :cwd (file-name-as-directory
+                                  (expand-file-name temporary-file-directory))
+                            :title "WW silent" :round 1 :last 1 :status 'starting)))
+                  (puthash id job emash-agent--tasks)
+                  (emash-agent--save job 1 'starting)
+                  (cl-letf (((symbol-function 'codebuddy-emash-acp-start)
+                             (lambda (&rest args)
+                               (setq conn (codebuddy-emash-acp--make-conn
+                                           :cwd (plist-get args :cwd)
+                                           :permission-handler (plist-get args :permission-handler)
+                                           :elicitation-handler (plist-get args :elicitation-handler)
+                                           :session-handlers (make-hash-table :test 'equal)
+                                           :pending (make-hash-table :test 'equal)
+                                           :send-fn #'ignore))
+                               conn))
+                            ((symbol-function 'codebuddy-emash-acp-initialize)
+                             (lambda (c cb)
+                               (setf (codebuddy-emash-acp-conn-initialized c) t)
+                               (funcall cb t c)))
+                            ((symbol-function 'codebuddy-emash-acp-session-new)
+                             (lambda (_c _cwd cb)
+                               (funcall cb t
+                                        (codebuddy-emash-test--ht
+                                         "sessionId" sid
+                                         "configOptions"
+                                         (vector
+                                          (codebuddy-emash-test--ht
+                                           "id" "mode" "type" "select"
+                                           "currentValue" cur-mode
+                                           "options"
+                                           (vconcat
+                                            (mapcar (lambda (v)
+                                                      (codebuddy-emash-test--ht "value" v))
+                                                    mode-vals))))))))
+                            ((symbol-function 'codebuddy-emash-acp-set-config-option)
+                             (lambda (_c _sid _cid _val cb &optional _type)
+                               (funcall cb t
+                                        (codebuddy-emash-test--ht
+                                         "configOptions"
+                                         (vector
+                                          (codebuddy-emash-test--ht
+                                           "id" "mode" "type" "select"
+                                           "currentValue" set-return-mode
+                                           "options"
+                                           (vconcat
+                                            (mapcar (lambda (v)
+                                                      (codebuddy-emash-test--ht "value" v))
+                                                    mode-vals))))))))
+                            ((symbol-function 'codebuddy-emash-acp-session-prompt)
+                             (lambda (_c _sid text cb)
+                               (push (cons text cb) prompt-calls))))
+                    (codebuddy-emash-agent-start job 1 "Edit repo"))
+                  (list :job job :conn conn :prompts prompt-calls))))
+      (dolist (spec '(("ww-no-default" "sid-ww-no-def" "bypassPermissions"
+                       ("auto" "bypassPermissions") "bypassPermissions")
+                      ("ww-stuck-silent" "sid-ww-stuck" "auto"
+                       ("auto" "default") "auto")))
+        (let* ((r (apply #'run-ww-start spec))
+               (job (plist-get r :job))
+               (conn (plist-get r :conn)))
+          (unwind-protect
+              (progn
+                (should (eq (emash-agent-task-status job) 'failed))
+                (should (equal (plist-get (gethash 1 (emash-agent-task-history job)) :error)
+                               "unsupported_access"))
+                (should (codebuddy-emash-acp-conn-closed conn))
+                (should-not (plist-get r :prompts)))
+            (when (buffer-live-p (emash-agent-task-buffer job))
+              (kill-buffer (emash-agent-task-buffer job)))))))))
+
 (provide 'codebuddy-emash-test)
 ;;; codebuddy-emash-test.el ends here
